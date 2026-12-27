@@ -6,9 +6,11 @@
  *  See LICENSES/README.md for more information.
  */
 
+#include "FileItemList.h"
 #include "URL.h"
 #include "filesystem/CurlFile.h"
 #include "filesystem/DAVDirectory.h"
+#include "filesystem/DAVFile.h"
 #include "platform/Environment.h"
 
 #include <algorithm>
@@ -128,6 +130,13 @@ public:
     return m_requests;
   }
 
+  void SetRedirectTarget(int statusCode, std::string baseUrl)
+  {
+    std::unique_lock lock(m_mutex);
+    m_redirectStatus = statusCode;
+    m_redirectBaseUrl = std::move(baseUrl);
+  }
+
 private:
   static bool WaitReadable(SOCKET socket)
   {
@@ -140,7 +149,15 @@ private:
 
   static void Send(SOCKET client, const std::string& data)
   {
-    send(client, data.data(), static_cast<int>(data.size()), SEND_FLAGS);
+    size_t sentTotal = 0;
+    while (sentTotal < data.size())
+    {
+      const int sent = send(client, data.data() + sentTotal,
+                            static_cast<int>(data.size() - sentTotal), SEND_FLAGS);
+      if (sent <= 0)
+        break;
+      sentTotal += static_cast<size_t>(sent);
+    }
   }
 
   void AcceptLoop()
@@ -178,9 +195,51 @@ private:
         received.append(buffer, read);
         continue;
       }
-      const std::string requestLine = received.substr(0, received.find("\r\n"));
-      const bool authorized = received.substr(0, end).find("Authorization:") != std::string::npos;
+      const std::string headerBlock = received.substr(0, end);
+      const std::string requestLine = headerBlock.substr(0, headerBlock.find("\r\n"));
+      const bool authorized = headerBlock.find("Authorization:") != std::string::npos;
+
+      size_t contentLength = 0;
+      const size_t clPos = headerBlock.find("Content-Length:");
+      if (clPos != std::string::npos)
+        contentLength = static_cast<size_t>(std::strtoull(headerBlock.c_str() + clPos + 15, nullptr, 10));
+
+      std::string destination;
+      const size_t destPos = headerBlock.find("Destination:");
+      if (destPos != std::string::npos)
+      {
+        const size_t lineEnd = headerBlock.find("\r\n", destPos);
+        destination = headerBlock.substr(destPos + 12,
+                                         lineEnd == std::string::npos ? std::string::npos : lineEnd - destPos - 12);
+        while (!destination.empty() && destination.front() == ' ')
+          destination.erase(destination.begin());
+      }
+
+      std::string rangeHeader;
+      const size_t rangePos = headerBlock.find("Range:");
+      if (rangePos != std::string::npos)
+      {
+        const size_t lineEnd = headerBlock.find("\r\n", rangePos);
+        rangeHeader = headerBlock.substr(rangePos + 6,
+                                         lineEnd == std::string::npos ? std::string::npos : lineEnd - rangePos - 6);
+        while (!rangeHeader.empty() && rangeHeader.front() == ' ')
+          rangeHeader.erase(rangeHeader.begin());
+      }
+
       received.erase(0, end + 4);
+      while (received.size() < contentLength && !m_stop)
+      {
+        if (!WaitReadable(client))
+          continue;
+        char buffer[4096];
+        const int read = recv(client, buffer, sizeof(buffer), 0);
+        if (read <= 0)
+          break;
+        received.append(buffer, read);
+      }
+      if (received.size() >= contentLength)
+        received.erase(0, contentLength);
+
       const size_t methodEnd = requestLine.find(' ');
       const std::string method = requestLine.substr(0, methodEnd);
       std::string target =
@@ -192,16 +251,35 @@ private:
         std::unique_lock lock(m_mutex);
         m_requests.push_back(method + " " + target);
       }
-      Respond(client, method, target, authorized);
+      Respond(client, method, target, authorized, destination, rangeHeader);
     }
     closesocket(client);
   }
 
-  static void Respond(SOCKET client,
-                      const std::string& method,
-                      const std::string& target,
-                      bool authorized)
+  void Respond(SOCKET client,
+               const std::string& method,
+               const std::string& target,
+               bool authorized,
+               const std::string& destination,
+               const std::string& rangeHeader) const
   {
+    int redirectStatus = 0;
+    std::string redirectBaseUrl;
+    {
+      std::unique_lock lock(m_mutex);
+      redirectStatus = m_redirectStatus;
+      redirectBaseUrl = m_redirectBaseUrl;
+    }
+
+    if (redirectStatus != 0 && !redirectBaseUrl.empty())
+    {
+      const std::string reason = (redirectStatus == 307) ? "Temporary Redirect" : "Found";
+      const std::string location = redirectBaseUrl + target;
+      Send(client, "HTTP/1.1 " + std::to_string(redirectStatus) + " " + reason +
+                       "\r\nLocation: " + location + "\r\nContent-Length: 0\r\n\r\n");
+      return;
+    }
+
     std::string status = "404 Not Found";
     std::string headers;
     std::string body = "missing";
@@ -252,6 +330,109 @@ private:
       status = "200 OK";
       body = "data";
     }
+    else if (target == "/authfile" && !authorized)
+    {
+      status = "401 Unauthorized";
+      headers = "WWW-Authenticate: Basic realm=\"test\"\r\n";
+      body = "denied";
+    }
+    else if (target == "/authfile")
+    {
+      const std::string fullData = "0123456789abcdef";
+      size_t start = 0;
+      if (rangeHeader.rfind("bytes=", 0) == 0)
+        start = static_cast<size_t>(std::strtoull(rangeHeader.c_str() + 6, nullptr, 10));
+      if (start > 0 && start < fullData.size())
+      {
+        status = "206 Partial Content";
+        body = fullData.substr(start);
+        headers = "Accept-Ranges: bytes\r\nContent-Range: bytes " + std::to_string(start) + "-" +
+                  std::to_string(fullData.size() - 1) + "/" + std::to_string(fullData.size()) +
+                  "\r\n";
+      }
+      else
+      {
+        status = "200 OK";
+        headers = "Accept-Ranges: bytes\r\n";
+        body = fullData;
+      }
+    }
+    else if (target == "/largeauthfile" && !authorized)
+    {
+      status = "401 Unauthorized";
+      headers = "WWW-Authenticate: Basic realm=\"test\"\r\n";
+      body = "denied";
+    }
+    else if (target == "/largeauthfile")
+    {
+      constexpr size_t totalSize = 65536;
+      size_t start = 0;
+      if (rangeHeader.rfind("bytes=", 0) == 0)
+        start = static_cast<size_t>(std::strtoull(rangeHeader.c_str() + 6, nullptr, 10));
+      if (start >= totalSize)
+      {
+        status = "416 Range Not Satisfiable";
+        body.clear();
+      }
+      else
+      {
+        body.resize(totalSize - start);
+        for (size_t i = 0; i < body.size(); ++i)
+          body[i] = static_cast<char>('a' + ((start + i) % 26));
+        if (start > 0)
+        {
+          status = "206 Partial Content";
+          headers = "Accept-Ranges: bytes\r\nContent-Range: bytes " + std::to_string(start) + "-" +
+                    std::to_string(totalSize - 1) + "/" + std::to_string(totalSize) + "\r\n";
+        }
+        else
+        {
+          status = "200 OK";
+          headers = "Accept-Ranges: bytes\r\n";
+        }
+      }
+    }
+    else if (target == "/dav/" && !authorized)
+    {
+      status = "401 Unauthorized";
+      headers = "WWW-Authenticate: Basic realm=\"test\"\r\n";
+      body = "denied";
+    }
+    else if (target == "/dav/" && method == "PROPFIND")
+    {
+      status = "207 Multi-Status";
+      headers = "Content-Type: text/xml; charset=\"utf-8\"\r\n";
+      body = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+             "<D:multistatus xmlns:D=\"DAV:\">"
+             "<D:response><D:href>/dav/</D:href>"
+             "<D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>"
+             "<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+             "<D:response><D:href>/dav/movie.mkv</D:href>"
+             "<D:propstat><D:prop><D:getcontentlength>4</D:getcontentlength></D:prop>"
+             "<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+             "</D:multistatus>";
+    }
+    else if (target == "/dav/old.mkv" && !authorized)
+    {
+      status = "401 Unauthorized";
+      headers = "WWW-Authenticate: Basic realm=\"test\"\r\n";
+      body = "denied";
+    }
+    else if (target == "/dav/old.mkv" && method == "MOVE")
+    {
+      const std::string expectedDest =
+          "http://127.0.0.1:" + std::to_string(m_port) + "/dav/new.mkv";
+      if (destination == expectedDest)
+      {
+        status = "201 Created";
+        body.clear();
+      }
+      else
+      {
+        status = "502 Bad Gateway";
+        body = "destination mismatch";
+      }
+    }
     else if (target == "/private")
     {
       status = "401 Unauthorized";
@@ -271,6 +452,8 @@ private:
 
   SOCKET m_listener{INVALID_SOCKET};
   int m_port{0};
+  int m_redirectStatus{0};
+  std::string m_redirectBaseUrl;
   std::atomic<bool> m_stop{false};
   std::atomic<int> m_connections{0};
   std::thread m_acceptThread;
@@ -390,4 +573,91 @@ TEST_F(TestCurlFile, StatAuthenticatesWhenHeadIsRejected)
       "http://user:pass@127.0.0.1:" + std::to_string(m_server.Port()) + "/authonly";
   EXPECT_EQ(0, Stat(url, buffer));
   EXPECT_EQ(4, buffer.st_size);
+}
+
+TEST_F(TestCurlFile, Redirect307CrossPortReauthenticates)
+{
+  CProbeServer redirectServer;
+  ASSERT_TRUE(redirectServer.Start());
+  redirectServer.SetRedirectTarget(307, "http://127.0.0.1:" + std::to_string(m_server.Port()));
+
+  const std::string authHttpBase =
+      "http://user:pass@127.0.0.1:" + std::to_string(redirectServer.Port());
+  const std::string authDavBase =
+      "dav://user:pass@127.0.0.1:" + std::to_string(redirectServer.Port());
+
+  // CCurlFile::Open 应跟随 307 并在跨端口目标上完成重新认证
+  XFILE::CCurlFile file;
+  ASSERT_TRUE(file.Open(CURL(authHttpBase + "/authfile")));
+  EXPECT_TRUE(file.WasRedirected307());
+  std::string content;
+  ASSERT_TRUE(file.ReadData(content));
+  EXPECT_EQ("0123456789abcdef", content);
+  file.Close();
+
+  // CCurlFile::Exists 与 Stat 均应支持跨端口 307 认证
+  EXPECT_TRUE(Exists(authHttpBase + "/authfile"));
+  struct __stat64 buffer{};
+  EXPECT_EQ(0, Stat(authHttpBase + "/authfile", buffer));
+  EXPECT_EQ(16, buffer.st_size);
+
+  // WebDAV 目录探测、列表与重命名（MOVE Destination 重写）均应通过 307 工作
+  EXPECT_TRUE(XFILE::CDAVDirectory().Exists(CURL(authDavBase + "/dav/")));
+  CFileItemList items;
+  ASSERT_TRUE(XFILE::CDAVDirectory().GetDirectory(CURL(authDavBase + "/dav/"), items));
+  ASSERT_EQ(1, items.Size());
+  EXPECT_EQ(authDavBase + "/dav/movie.mkv", items[0]->GetPath());
+
+  EXPECT_TRUE(XFILE::CDAVFile().Rename(CURL(authDavBase + "/dav/old.mkv"),
+                                       CURL(authDavBase + "/dav/new.mkv")));
+}
+
+TEST_F(TestCurlFile, Redirect302CrossPortDoesNotLeakAuth)
+{
+  CProbeServer redirectServer;
+  ASSERT_TRUE(redirectServer.Start());
+  redirectServer.SetRedirectTarget(302, "http://127.0.0.1:" + std::to_string(m_server.Port()));
+
+  const std::string authUrl =
+      "http://user:pass@127.0.0.1:" + std::to_string(redirectServer.Port()) + "/authfile";
+
+  XFILE::CCurlFile file;
+  EXPECT_FALSE(file.Open(CURL(authUrl)));
+  EXPECT_FALSE(Exists(authUrl));
+  struct __stat64 buffer{};
+  EXPECT_EQ(-1, Stat(authUrl, buffer));
+}
+
+TEST_F(TestCurlFile, Redirect307ReconnectFollowsNewRandomPort)
+{
+  CProbeServer target1;
+  CProbeServer target2;
+  CProbeServer redirectServer;
+  ASSERT_TRUE(target1.Start());
+  ASSERT_TRUE(target2.Start());
+  ASSERT_TRUE(redirectServer.Start());
+
+  redirectServer.SetRedirectTarget(307, "http://127.0.0.1:" + std::to_string(target1.Port()));
+
+  const std::string authUrl =
+      "http://user:pass@127.0.0.1:" + std::to_string(redirectServer.Port()) + "/largeauthfile";
+
+  XFILE::CCurlFile file;
+  file.SetBufferSize(4096);
+  ASSERT_TRUE(file.Open(CURL(authUrl)));
+  EXPECT_EQ(65536, file.GetLength());
+
+  // 模拟第一个随机端口失效并切换到新的随机端口
+  target1.Stop();
+  redirectServer.SetRedirectTarget(307, "http://127.0.0.1:" + std::to_string(target2.Port()));
+
+  // Seek 超过缓冲需要重连时，应自动回退原始 URL 跟随最新的 307 随机端口
+  constexpr int64_t seekPos = 32768;
+  ASSERT_EQ(seekPos, file.Seek(seekPos, SEEK_SET));
+  EXPECT_GT(target2.Connections(), 0);
+  char buf[16]{};
+  ASSERT_EQ(16, file.Read(buf, sizeof(buf)));
+  for (size_t i = 0; i < sizeof(buf); ++i)
+    EXPECT_EQ(static_cast<char>('a' + ((seekPos + i) % 26)), buf[i]);
+  file.Close();
 }

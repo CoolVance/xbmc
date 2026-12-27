@@ -12,6 +12,7 @@
 #include "DllLibCurl.h"
 #include "URL.h"
 #include "utils/RegExp.h"
+#include "utils/StringUtils.h"
 #include "utils/XBMCTinyXML2.h"
 #include "utils/log.h"
 
@@ -19,6 +20,27 @@
 
 using namespace XFILE;
 using namespace XCURL;
+
+namespace
+{
+int EffectivePort(const CURL& url)
+{
+  if (url.HasPort())
+    return url.GetPort();
+  if (url.IsProtocol("https"))
+    return 443;
+  if (url.IsProtocol("http"))
+    return 80;
+  return 0;
+}
+
+bool HasSameOrigin(const CURL& lhs, const CURL& rhs)
+{
+  return StringUtils::EqualsNoCase(lhs.GetProtocol(), rhs.GetProtocol()) &&
+         StringUtils::EqualsNoCase(lhs.GetHostName(), rhs.GetHostName()) &&
+         EffectivePort(lhs) == EffectivePort(rhs);
+}
+} // namespace
 
 CDAVFile::CDAVFile(void)
   : CCurlFile()
@@ -41,11 +63,45 @@ bool CDAVFile::Execute(const CURL& url)
                                 &m_state->m_easyHandle,
                                 &m_state->m_multiHandle);
 
-  // setup common curl options
-  SetCommonOptions(m_state);
-  SetRequestHeaders(m_state);
+  auto connectRequest = [&]() {
+    // setup common curl options
+    SetCommonOptions(m_state);
+    SetRequestHeaders(m_state);
+    return m_state->Connect(m_bufferSize);
+  };
 
-  m_lastResponseCode = m_state->Connect(m_bufferSize);
+  m_lastResponseCode = connectRequest();
+
+  for (int attempt = 0; attempt < m_redirectlimit; ++attempt)
+  {
+    std::string redirectedUrl;
+    if (TryResolveRedirectedAuthUrl(m_lastResponseCode, redirectedUrl))
+    {
+      RewriteDestinationForRedirect(m_url, redirectedUrl);
+      m_state->Disconnect();
+      m_state->m_bFirstLoop = true;
+      m_url = redirectedUrl;
+      m_lastResponseCode = connectRequest();
+      continue;
+    }
+
+    // 307 重定向改变了协议/主机/端口时，重写同源的 MOVE Destination 请求头再重试
+    if (m_lastResponseCode >= 400 && m_state->m_redirected307)
+    {
+      const std::string efurl = GetInfoString(CURLINFO_EFFECTIVE_URL);
+      if (!efurl.empty() && efurl != m_url && RewriteDestinationForRedirect(m_url, efurl))
+      {
+        m_state->Disconnect();
+        m_state->m_bFirstLoop = true;
+        m_url = efurl;
+        m_lastResponseCode = connectRequest();
+        continue;
+      }
+    }
+
+    break;
+  }
+
   // Code 0: no response arrived (server unreachable or connection dropped).
   if (m_lastResponseCode <= 0 || m_lastResponseCode >= 400)
     return false;
@@ -200,4 +256,28 @@ bool CDAVFile::Rename(const CURL& url, const CURL& urlnew)
   dav.Close();
 
   return true;
+}
+
+bool CDAVFile::RewriteDestinationForRedirect(const std::string& oldUrlStr,
+                                             const std::string& newUrlStr)
+{
+  for (auto& [header, value] : m_requestheaders)
+  {
+    if (!StringUtils::EqualsNoCase(header, "destination") || value.empty())
+      continue;
+
+    const CURL oldUrl(oldUrlStr);
+    const CURL newUrl(newUrlStr);
+    CURL destUrl(value);
+    if (!HasSameOrigin(destUrl, oldUrl) || HasSameOrigin(oldUrl, newUrl))
+      return false;
+
+    destUrl.SetProtocol(newUrl.GetProtocol());
+    destUrl.SetHostName(newUrl.GetHostName());
+    destUrl.SetPort(newUrl.GetPort());
+    value = destUrl.GetWithoutUserDetails();
+    return true;
+  }
+
+  return false;
 }

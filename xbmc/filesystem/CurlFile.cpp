@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cassert>
 #include <climits>
+#include <cstdlib>
 #include <utility>
 #include <vector>
 
@@ -217,10 +218,33 @@ size_t CCurlFile::CReadState::HeaderCallback(void *ptr, size_t size, size_t nmem
   // libcurl doc says that this info is not always \0 terminated
   const char* strBuf = (const char*)ptr;
   const size_t iSize = size * nmemb;
+  if (iSize == 0)
+    return 0;
   if (strBuf[iSize - 1] == 0)
     inString.assign(strBuf, iSize - 1); // skip last char if it's zero
   else
     inString.append(strBuf, iSize);
+
+  // 仅在每个响应的首行解析 HTTP 状态码，用于跟踪是否经历了纯 307 重定向链
+  if ((m_httpheader.IsHeaderDone() || m_httpheader.GetProtoLine().empty()) &&
+      StringUtils::StartsWithNoCase(inString, "HTTP/"))
+  {
+    const size_t spacePos = inString.find(' ');
+    if (spacePos != std::string::npos)
+    {
+      const long statusCode = std::strtol(inString.c_str() + spacePos + 1, nullptr, 10);
+      if (statusCode == 307)
+      {
+        if (!m_non307Redirect)
+          m_redirected307 = true;
+      }
+      else if (statusCode >= 300 && statusCode < 400 && statusCode != 304)
+      {
+        m_redirected307 = false;
+        m_non307Redirect = true;
+      }
+    }
+  }
 
   m_httpheader.Parse(inString);
 
@@ -324,6 +348,8 @@ CCurlFile::CReadState::CReadState()
   m_readBuffer = 0;
   m_isPaused = false;
   m_bRetry = true;
+  m_redirected307 = false;
+  m_non307Redirect = false;
   m_curlHeaderList = NULL;
   m_curlAliasList = NULL;
 }
@@ -414,6 +440,7 @@ long CCurlFile::CReadState::Connect(unsigned int size)
   m_buffer.Destroy();
   m_buffer.Create(size * 3);
   m_httpheader.Clear();
+  ResetRedirectState();
 
   // read some data in to try and obtain the length
   // maybe there's a better way to get this info??
@@ -473,6 +500,13 @@ void CCurlFile::CReadState::Disconnect()
   if( m_curlAliasList )
     g_curlInterface.slist_free_all(m_curlAliasList);
   m_curlAliasList = NULL;
+  ResetRedirectState();
+}
+
+void CCurlFile::CReadState::ResetRedirectState()
+{
+  m_redirected307 = false;
+  m_non307Redirect = false;
 }
 
 
@@ -522,12 +556,15 @@ void CCurlFile::Close()
   m_oldState = NULL;
 
   m_url.clear();
+  m_origUrl.clear();
+  m_lastRedirect307Url.clear();
   m_referer.clear();
   m_cookie.clear();
 
   m_opened = false;
   m_forWrite = false;
   m_inError = false;
+  m_redirected307 = false;
 
   if (m_dnsCacheList)
     g_curlInterface.slist_free_all(m_dnsCacheList);
@@ -538,6 +575,7 @@ void CCurlFile::SetCommonOptions(CReadState* state, bool failOnError /* = true *
 {
   CURL_HANDLE* h = state->m_easyHandle;
 
+  state->ResetRedirectState();
   g_curlInterface.easy_reset(h);
 
   g_curlInterface.easy_setopt(h, CURLOPT_DEBUGFUNCTION, debug_callback);
@@ -1129,9 +1167,11 @@ bool CCurlFile::Open(const CURL& url)
 {
   m_opened = true;
   m_seekable = true;
+  m_redirected307 = false;
 
   CURL url2(url);
   ParseAndCorrectUrl(url2);
+  m_origUrl = m_url;
 
   std::string redactPath = CURL::GetRedacted(m_url);
   CLog::Log(LOGDEBUG, "CurlFile::{} - <{}>", __FUNCTION__, redactPath);
@@ -1143,14 +1183,39 @@ bool CCurlFile::Open(const CURL& url)
                                 &m_state->m_easyHandle,
                                 &m_state->m_multiHandle);
 
-  // setup common curl options
-  SetCommonOptions(m_state,
-                   m_failOnError && !CServiceBroker::GetLogging().CanLogComponent(LOGCURL));
-  SetRequestHeaders(m_state);
-  m_state->m_sendRange = m_seekable;
-  m_state->m_bRetry = m_allowRetry;
+  const bool failOnError =
+      m_failOnError && !CServiceBroker::GetLogging().CanLogComponent(LOGCURL);
+  auto connectCurrent = [&]() {
+    // setup common curl options
+    SetCommonOptions(m_state, failOnError);
+    SetRequestHeaders(m_state);
+    m_state->m_sendRange = m_seekable;
+    m_state->m_bRetry = m_allowRetry;
+    return m_state->Connect(m_bufferSize);
+  };
 
-  m_httpresponse = m_state->Connect(m_bufferSize);
+  m_httpresponse = connectCurrent();
+
+  // 307 跨主机/跨端口重定向时 libcurl 默认不发送凭据，收到 401 时针对重定向目标重新认证
+  bool non307Seen = m_state->m_non307Redirect;
+  bool any307Seen = m_state->m_redirected307;
+  std::string redirectedUrl;
+  for (int attempt = 0;
+       attempt < m_redirectlimit && TryResolveRedirectedAuthUrl(m_httpresponse, redirectedUrl);
+       ++attempt)
+  {
+    CLog::Log(LOGDEBUG, "CCurlFile::{} - <{}> Retrying authentication after 307 redirect to {}",
+              __FUNCTION__, redactPath, CURL::GetRedacted(redirectedUrl));
+    m_state->Disconnect();
+    m_state->m_bFirstLoop = true;
+    m_url = redirectedUrl;
+    m_httpresponse = connectCurrent();
+    if (m_state->m_non307Redirect)
+      non307Seen = true;
+    else if (m_state->m_redirected307)
+      any307Seen = true;
+  }
+  m_redirected307 = any307Seen && !non307Seen;
 
   long hte = 0;
 
@@ -1246,8 +1311,13 @@ bool CCurlFile::OpenForWrite(const CURL& url, bool bOverWrite)
   if (Exists(url) && !bOverWrite)
     return false;
 
+  const std::string redirected307Url = m_lastRedirect307Url;
+
   CURL url2(url);
   ParseAndCorrectUrl(url2);
+  // 复用 Exists 探测得到的 307 目标地址，避免流式 PUT 遇 307 重定向无法回退或丢失认证
+  if (!redirected307Url.empty())
+    m_url = redirected307Url;
 
   CLog::Log(LOGDEBUG, "CCurlFile::{} - Opening {}", __FUNCTION__, CURL::GetRedacted(m_url));
 
@@ -1379,6 +1449,8 @@ bool CCurlFile::Exists(const CURL& url)
     return true;
   }
 
+  m_lastRedirect307Url.clear();
+
   CURL url2(url);
   ParseAndCorrectUrl(url2);
   const bool isHttp = url2.IsProtocol("http") || url2.IsProtocol("https");
@@ -1389,66 +1461,139 @@ bool CCurlFile::Exists(const CURL& url)
                               url2.GetHostName().c_str(),
                               &m_state->m_easyHandle, NULL);
 
-  // Fail-on-error closes the connection after an error status. Keep it for FTP so an HTTP
-  // proxy error does not read as success, and for custom requests such as PROPFIND, whose
-  // error body would stay on the pooled connection.
-  SetCommonOptions(m_state, !isHttp || !m_customrequest.empty());
-  SetRequestHeaders(m_state);
-  g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_TIMEOUT, CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_curlconnecttimeout);
-  if (isPropfind)
-  {
-    // Consume the body before returning the connection to the pool.
-    g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_WRITEFUNCTION,
-                                discard_body_callback);
-  }
-  else
-  {
-    g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_NOBODY, 1);
-    g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_WRITEDATA,
-                                NULL); /* will cause write failure*/
-  }
-
-  if(url2.IsProtocol("ftp") || url2.IsProtocol("ftps"))
-  {
-    g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_FILETIME, 1);
-    // nocwd is less standard, will return empty list for non-existed remote dir on some ftp server, avoid it.
-    if (StringUtils::EndsWith(url2.GetFileName(), "/"))
-      g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_FTP_FILEMETHOD, CURLFTPMETHOD_SINGLECWD);
+  auto configureProbe = [&]() {
+    // Fail-on-error closes the connection after an error status. Keep it for FTP so an HTTP
+    // proxy error does not read as success, and for custom requests such as PROPFIND, whose
+    // error body would stay on the pooled connection.
+    SetCommonOptions(m_state, !isHttp || !m_customrequest.empty());
+    SetRequestHeaders(m_state);
+    g_curlInterface.easy_setopt(
+        m_state->m_easyHandle, CURLOPT_TIMEOUT,
+        CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_curlconnecttimeout);
+    if (isPropfind)
+    {
+      // Consume the body before returning the connection to the pool.
+      g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_WRITEFUNCTION,
+                                  discard_body_callback);
+    }
     else
-      g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_FTP_FILEMETHOD, CURLFTPMETHOD_NOCWD);
-  }
+    {
+      g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_NOBODY, 1);
+      g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_WRITEDATA,
+                                  NULL); /* will cause write failure*/
+    }
 
+    if (url2.IsProtocol("ftp") || url2.IsProtocol("ftps"))
+    {
+      g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_FILETIME, 1);
+      // nocwd is less standard, will return empty list for non-existed remote dir on some ftp server, avoid it.
+      if (StringUtils::EndsWith(url2.GetFileName(), "/"))
+        g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_FTP_FILEMETHOD,
+                                    CURLFTPMETHOD_SINGLECWD);
+      else
+        g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_FTP_FILEMETHOD,
+                                    CURLFTPMETHOD_NOCWD);
+    }
+  };
+
+  configureProbe();
   CURLcode result =
       PerformWithTransientRetries(m_state->m_easyHandle, url, __FUNCTION__, isPropfind);
 
   long responseCode = 0;
   g_curlInterface.easy_getinfo(m_state->m_easyHandle, CURLINFO_RESPONSE_CODE, &responseCode);
+
+  bool non307Seen = m_state->m_non307Redirect;
+  bool any307Seen = m_state->m_redirected307;
+  std::string redirectedUrl;
+  for (int attempt = 0;
+       attempt < m_redirectlimit && TryResolveRedirectedAuthUrl(responseCode, redirectedUrl);
+       ++attempt)
+  {
+    m_url = redirectedUrl;
+    configureProbe();
+    result = PerformWithTransientRetries(m_state->m_easyHandle, url, __FUNCTION__, isPropfind);
+    responseCode = 0;
+    g_curlInterface.easy_getinfo(m_state->m_easyHandle, CURLINFO_RESPONSE_CODE, &responseCode);
+    if (m_state->m_non307Redirect)
+      non307Seen = true;
+    else if (m_state->m_redirected307)
+      any307Seen = true;
+  }
+
+  auto saveRedirect307Url = [&]() {
+    if (any307Seen && !non307Seen)
+    {
+      const std::string efurl = GetInfoString(CURLINFO_EFFECTIVE_URL);
+      if (!efurl.empty())
+        m_lastRedirect307Url = efurl;
+    }
+  };
+
   const bool httpStatus = isHttp || result == CURLE_HTTP_RETURNED_ERROR;
 
   if (httpStatus && responseCode >= 400)
   {
     if (responseCode == 405 && !isPropfind)
     {
-      // If we get a Method Not Allowed response, retry with a GET Request
-      g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_NOBODY, 0);
+      auto performRangeGet = [&](bool resetHandle) {
+        if (resetHandle)
+        {
+          SetCommonOptions(m_state, !isHttp || !m_customrequest.empty());
+          SetRequestHeaders(m_state);
+          g_curlInterface.easy_setopt(
+              m_state->m_easyHandle, CURLOPT_TIMEOUT,
+              CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_curlconnecttimeout);
+        }
+        else
+        {
+          m_state->ResetRedirectState();
+        }
+        // If we get a Method Not Allowed response, retry with a GET Request
+        g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_NOBODY, 0);
 
-      g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_FILETIME, 1);
-      g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_XFERINFOFUNCTION,
-                                  transfer_abort_callback);
-      g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_NOPROGRESS, 0);
+        g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_FILETIME, 1);
+        g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_XFERINFOFUNCTION,
+                                    transfer_abort_callback);
+        g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_NOPROGRESS, 0);
 
-      curl_slist* list = NULL;
-      list =
-          g_curlInterface.slist_append(list, "Range: bytes=0-1"); /* try to only request 1 byte */
-      g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_HTTPHEADER, list);
+        curl_slist* list = NULL;
+        for (const auto& [header, value] : m_requestheaders)
+        {
+          if (!StringUtils::EqualsNoCase(header, "range"))
+          {
+            const std::string buffer = header + ": " + value;
+            list = g_curlInterface.slist_append(list, buffer.c_str());
+          }
+        }
+        list =
+            g_curlInterface.slist_append(list, "Range: bytes=0-1"); /* try to only request 1 byte */
+        g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_HTTPHEADER, list);
 
-      result = PerformWithTransientRetries(m_state->m_easyHandle, url, __FUNCTION__);
-      g_curlInterface.slist_free_all(list);
+        result = PerformWithTransientRetries(m_state->m_easyHandle, url, __FUNCTION__);
+        g_curlInterface.slist_free_all(list);
 
-      g_curlInterface.easy_getinfo(m_state->m_easyHandle, CURLINFO_RESPONSE_CODE, &responseCode);
+        responseCode = 0;
+        g_curlInterface.easy_getinfo(m_state->m_easyHandle, CURLINFO_RESPONSE_CODE, &responseCode);
+        if (m_state->m_non307Redirect)
+          non307Seen = true;
+        else if (m_state->m_redirected307)
+          any307Seen = true;
+      };
+
+      performRangeGet(false);
+
+      for (int attempt = 0;
+           attempt < m_redirectlimit && TryResolveRedirectedAuthUrl(responseCode, redirectedUrl);
+           ++attempt)
+      {
+        m_url = redirectedUrl;
+        performRangeGet(true);
+      }
 
       if (responseCode < 400 && (result == CURLE_WRITE_ERROR || result == CURLE_OK))
       {
+        saveRedirect307Url();
         g_curlInterface.easy_release(&m_state->m_easyHandle, NULL);
         return true;
       }
@@ -1463,6 +1608,7 @@ bool CCurlFile::Exists(const CURL& url)
   }
   else if (result == CURLE_OK || (!isPropfind && result == CURLE_WRITE_ERROR))
   {
+    saveRedirect307Url();
     g_curlInterface.easy_release(&m_state->m_easyHandle, NULL);
     return true;
   }
@@ -1472,6 +1618,7 @@ bool CCurlFile::Exists(const CURL& url)
               g_curlInterface.easy_strerror(result), result);
   }
 
+  saveRedirect307Url();
   errno = ENOENT;
   g_curlInterface.easy_release(&m_state->m_easyHandle, NULL);
   return false;
@@ -1620,18 +1767,54 @@ int64_t CCurlFile::Seek(int64_t iFilePosition, int iWhence)
 
 long CCurlFile::Reconnect(int64_t pos)
 {
-  // re-setup common curl options
-  SetCommonOptions(m_state);
+  auto connectAtPos = [&]() {
+    // re-setup common curl options
+    SetCommonOptions(m_state);
 
-  /* caller might have changed some headers (needed for daap)*/
-  //! @todo daap is gone. is this needed for something else?
-  SetRequestHeaders(m_state);
+    /* caller might have changed some headers (needed for daap)*/
+    //! @todo daap is gone. is this needed for something else?
+    SetRequestHeaders(m_state);
 
-  m_state->m_filePos = pos;
-  m_state->m_sendRange = true;
-  m_state->m_bRetry = m_allowRetry;
+    m_state->m_filePos = pos;
+    m_state->m_sendRange = true;
+    m_state->m_bRetry = m_allowRetry;
 
-  return m_state->Connect(m_bufferSize);
+    return m_state->Connect(m_bufferSize);
+  };
+
+  long response = connectAtPos();
+
+  // 若 307 重定向后的动态随机端口无法连接，则回退原始 URL 重新获取最新的 307 目标
+  if (response <= 0 && !m_origUrl.empty() && m_origUrl != m_url)
+  {
+    CLog::Log(LOGWARNING,
+              "CCurlFile::{} - <{}> Reconnect to redirected URL failed, retrying original URL",
+              __FUNCTION__, CURL::GetRedacted(m_url));
+    m_state->Disconnect();
+    m_state->m_bFirstLoop = true;
+    m_url = m_origUrl;
+    response = connectAtPos();
+  }
+
+  std::string redirectedUrl;
+  for (int attempt = 0;
+       attempt < m_redirectlimit && TryResolveRedirectedAuthUrl(response, redirectedUrl);
+       ++attempt)
+  {
+    m_state->Disconnect();
+    m_state->m_bFirstLoop = true;
+    m_url = redirectedUrl;
+    response = connectAtPos();
+  }
+
+  if (response > 0 && response < 400)
+  {
+    const std::string efurl = GetInfoString(CURLINFO_EFFECTIVE_URL);
+    if (!efurl.empty())
+      m_url = efurl;
+  }
+
+  return response;
 }
 
 int64_t CCurlFile::GetLength()
@@ -1671,28 +1854,48 @@ int CCurlFile::Stat(const CURL& url, struct __stat64* buffer)
                               url2.GetHostName().c_str(),
                               &m_state->m_easyHandle, NULL);
 
-  // Fail-on-error closes the connection after an error status. Keep it for FTP so an HTTP
-  // proxy error does not read as success, and for custom requests such as PROPFIND, whose
-  // error body would stay on the pooled connection.
-  SetCommonOptions(m_state, !isHttp || !m_customrequest.empty());
-  SetRequestHeaders(m_state);
-  g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_TIMEOUT, CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_curlconnecttimeout);
-  g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_NOBODY, 1);
-  g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_FILETIME , 1);
+  auto configureHead = [&]() {
+    // Fail-on-error closes the connection after an error status. Keep it for FTP so an HTTP
+    // proxy error does not read as success, and for custom requests such as PROPFIND, whose
+    // error body would stay on the pooled connection.
+    SetCommonOptions(m_state, !isHttp || !m_customrequest.empty());
+    SetRequestHeaders(m_state);
+    g_curlInterface.easy_setopt(
+        m_state->m_easyHandle, CURLOPT_TIMEOUT,
+        CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_curlconnecttimeout);
+    g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_NOBODY, 1);
+    g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_FILETIME, 1);
 
-  if(url2.IsProtocol("ftp"))
-  {
-    // nocwd is less standard, will return empty list for non-existed remote dir on some ftp server, avoid it.
-    if (StringUtils::EndsWith(url2.GetFileName(), "/"))
-      g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_FTP_FILEMETHOD, CURLFTPMETHOD_SINGLECWD);
-    else
-      g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_FTP_FILEMETHOD, CURLFTPMETHOD_NOCWD);
-  }
+    if (url2.IsProtocol("ftp"))
+    {
+      // nocwd is less standard, will return empty list for non-existed remote dir on some ftp server, avoid it.
+      if (StringUtils::EndsWith(url2.GetFileName(), "/"))
+        g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_FTP_FILEMETHOD,
+                                    CURLFTPMETHOD_SINGLECWD);
+      else
+        g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_FTP_FILEMETHOD,
+                                    CURLFTPMETHOD_NOCWD);
+    }
+  };
 
+  configureHead();
   CURLcode result = PerformWithTransientRetries(m_state->m_easyHandle, url, __FUNCTION__);
 
   long responseCode = 0;
   g_curlInterface.easy_getinfo(m_state->m_easyHandle, CURLINFO_RESPONSE_CODE, &responseCode);
+
+  std::string redirectedUrl;
+  for (int attempt = 0;
+       attempt < m_redirectlimit && TryResolveRedirectedAuthUrl(responseCode, redirectedUrl);
+       ++attempt)
+  {
+    m_url = redirectedUrl;
+    configureHead();
+    result = PerformWithTransientRetries(m_state->m_easyHandle, url, __FUNCTION__);
+    responseCode = 0;
+    g_curlInterface.easy_getinfo(m_state->m_easyHandle, CURLINFO_RESPONSE_CODE, &responseCode);
+  }
+
   bool httpStatus = isHttp || result == CURLE_HTTP_RETURNED_ERROR;
 
   if (httpStatus && responseCode == 404)
@@ -1705,20 +1908,38 @@ int CCurlFile::Stat(const CURL& url, struct __stat64* buffer)
   if (result == CURLE_GOT_NOTHING || (httpStatus && responseCode >= 400) ||
       result == CURLE_RECV_ERROR /* some silly shoutcast servers */)
   {
-    /* some http servers and shoutcast servers don't give us any data on a head request */
-    /* request normal and just bail out via the write callback after we received data */
-    /* somehow curl doesn't reset CURLOPT_NOBODY properly so reset everything */
-    SetCommonOptions(m_state, !isHttp || !m_customrequest.empty());
-    SetRequestHeaders(m_state);
-    g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_TIMEOUT, CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_curlconnecttimeout);
-    g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_FILETIME, 1);
-    // Not the progress meter, which also counts the body of a 401 that curl answers with
-    // credentials
-    g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_WRITEDATA, NULL);
+    auto configureGetFallback = [&]() {
+      /* some http servers and shoutcast servers don't give us any data on a head request */
+      /* request normal and just bail out via the write callback after we received data */
+      /* somehow curl doesn't reset CURLOPT_NOBODY properly so reset everything */
+      SetCommonOptions(m_state, !isHttp || !m_customrequest.empty());
+      SetRequestHeaders(m_state);
+      g_curlInterface.easy_setopt(
+          m_state->m_easyHandle, CURLOPT_TIMEOUT,
+          CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_curlconnecttimeout);
+      g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_FILETIME, 1);
+      // Not the progress meter, which also counts the body of a 401 that curl answers with
+      // credentials
+      g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_WRITEDATA, NULL);
+    };
 
+    configureGetFallback();
     result = PerformWithTransientRetries(m_state->m_easyHandle, url, __FUNCTION__);
 
+    responseCode = 0;
     g_curlInterface.easy_getinfo(m_state->m_easyHandle, CURLINFO_RESPONSE_CODE, &responseCode);
+
+    for (int attempt = 0;
+         attempt < m_redirectlimit && TryResolveRedirectedAuthUrl(responseCode, redirectedUrl);
+         ++attempt)
+    {
+      m_url = redirectedUrl;
+      configureGetFallback();
+      result = PerformWithTransientRetries(m_state->m_easyHandle, url, __FUNCTION__);
+      responseCode = 0;
+      g_curlInterface.easy_getinfo(m_state->m_easyHandle, CURLINFO_RESPONSE_CODE, &responseCode);
+    }
+
     httpStatus = isHttp || result == CURLE_HTTP_RETURNED_ERROR;
   }
 
@@ -2099,6 +2320,29 @@ std::string CCurlFile::GetInfoString(int infoType)
     return "";
   }
   return (info ? info : "");
+}
+
+bool CCurlFile::HasAuthCredentials() const
+{
+  if (!m_username.empty())
+    return true;
+
+  for (const auto& [header, value] : m_requestheaders)
+  {
+    if (StringUtils::EqualsNoCase(header, "authorization") && !value.empty())
+      return true;
+  }
+
+  return false;
+}
+
+bool CCurlFile::TryResolveRedirectedAuthUrl(long responseCode, std::string& effectiveUrl)
+{
+  if (responseCode != 401 || !m_state->m_redirected307 || !HasAuthCredentials())
+    return false;
+
+  effectiveUrl = GetInfoString(CURLINFO_EFFECTIVE_URL);
+  return !effectiveUrl.empty() && effectiveUrl != m_url;
 }
 
 /* STATIC FUNCTIONS */

@@ -27,6 +27,7 @@
 #include "addons/AddonManager.h"
 #include "addons/addoninfo/AddonType.h"
 #include "cores/VideoPlayer/Interface/InputStreamConstants.h"
+#include "filesystem/CurlFile.h"
 #include "filesystem/File.h"
 #include "filesystem/IFileTypes.h"
 #include "storage/MediaManager.h"
@@ -159,8 +160,20 @@ std::shared_ptr<CDVDInputStream> CDVDFactoryInputStream::CreateInputStream(
         {
           CURL finalUrl(effectiveUrl);
           finalUrl.SetProtocolOptions(origUrl.GetProtocolOptions());
-          finalUrl.SetUserName(origUrl.GetUserName());
-          finalUrl.SetPassword(origUrl.GetPassWord());
+          if (!origUrl.GetUserName().empty())
+          {
+            finalUrl.SetUserName(origUrl.GetUserName());
+            finalUrl.SetPassword(origUrl.GetPassWord());
+          }
+          else if (const auto* curlFile =
+                       dynamic_cast<const XFILE::CCurlFile*>(file.GetImplementation());
+                   curlFile && curlFile->WasRedirected307())
+          {
+            // 仅在纯 307 重定向时同步 passwords.xml 中保存的凭据，避免 302 跳转泄露给第三方站点
+            const CURL authOrigUrl = URIUtils::AddCredentials(origUrl);
+            finalUrl.SetUserName(authOrigUrl.GetUserName());
+            finalUrl.SetPassword(authOrigUrl.GetPassWord());
+          }
           finalFileitem.SetDynPath(finalUrl.Get());
         }
       }

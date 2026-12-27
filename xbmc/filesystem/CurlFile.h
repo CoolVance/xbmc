@@ -86,6 +86,7 @@ namespace XFILE
 
       const CHttpHeader& GetHttpHeader() const { return m_state->m_httpheader; }
       const std::string& GetURL() const { return m_url; }
+      bool WasRedirected307() const { return m_redirected307; }
 
       /* static function that will get content type of a file */
       static bool GetHttpHeader(const CURL &url, CHttpHeader &headers);
@@ -120,6 +121,8 @@ namespace XFILE
           bool m_sendRange;
           bool m_bLastError;
           bool m_bRetry;
+          bool m_redirected307;
+          bool m_non307Redirect;
 
           char* m_readBuffer;
 
@@ -143,6 +146,7 @@ namespace XFILE
           void SetResume(void);
           long Connect(unsigned int size);
           void Disconnect();
+          void ResetRedirectState();
       };
 
     protected:
@@ -155,6 +159,8 @@ namespace XFILE
       long Reconnect(int64_t pos);
       bool Service(const std::string& strURL, std::string& strHTML);
       std::string GetInfoString(int infoType);
+      bool HasAuthCredentials() const;
+      bool TryResolveRedirectedAuthUrl(long responseCode, std::string& effectiveUrl);
 
     protected:
       CReadState* m_state;
@@ -163,6 +169,8 @@ namespace XFILE
       int64_t m_writeOffset = 0;
 
       std::string m_url;
+      std::string m_origUrl;
+      std::string m_lastRedirect307Url;
       std::string m_userAgent;
       ProxyType m_proxytype = ProxyType::HTTP;
       std::string m_proxyhost;
@@ -196,6 +204,7 @@ namespace XFILE
       bool m_allowRetry;
       bool m_verifyPeer = true;
       bool m_failOnError = true;
+      bool m_redirected307 = false;
       curl_slist* m_dnsCacheList = nullptr;
 
       CRingBuffer m_buffer; // our ringhold buffer

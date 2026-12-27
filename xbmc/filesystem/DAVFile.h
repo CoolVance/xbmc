@@ -26,6 +26,8 @@ namespace XFILE
     virtual int GetLastResponseCode() { return m_lastResponseCode; }
 
   private:
+    bool RewriteDestinationForRedirect(const std::string& oldUrlStr, const std::string& newUrlStr);
+
     int m_lastResponseCode = 0;
   };
 }

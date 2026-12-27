@@ -1,0 +1,934 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: '目标架构 (armeabi-v7a=32位, arm64-v8a=64位, both=双架构)'
+        required: true
+        default: 'armeabi-v7a'
+        type: choice
+        options:
+          - armeabi-v7a
+          - arm64-v8a
+          - both
+      include_ah2:
+        description: '集成 Arctic Horizon 2 皮肤及全部依赖插件'
+        required: true
+        default: true
+        type: boolean
+      set_ah2_default:
+        description: '将 Arctic Horizon 2 设为启动默认皮肤'
+        required: true
+        default: true
+        type: boolean
+      default_zh_cn:
+        description: '内置中文简体语言包并设为默认语言与 CJK 字体'
+        required: true
+        default: true
+        type: boolean
+      include_jellyfin:
+        description: '集成 Jellyfin 仓库与插件（含 307 动态端口支持）'
+        required: true
+        default: true
+        type: boolean
+      http_proxy:
+        description: '预填 HTTP 代理地址 (host:port，留空则不预填)'
+        required: false
+        default: '192.168.88.3:7890'
+        type: string
+      enable_http_proxy:
+        description: '默认启用 HTTP 代理（关闭则仅保留预填地址与端口）'
+        required: true
+        default: false
+        type: boolean
+      create_release:
+        description: '自动发布到 GitHub Release'
+        required: true
+        default: false
+        type: boolean
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-matrix:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - id: set-matrix
+        shell: bash
+        run: |
+          ABI="${{ inputs.abi || 'both' }}"
+          if [ "$ABI" = "arm64-v8a" ]; then
+            echo 'matrix={"include":[{"abi":"arm64-v8a","host":"aarch64-linux-android"}]}' >> "$GITHUB_OUTPUT"
+          elif [ "$ABI" = "armeabi-v7a" ]; then
+            echo 'matrix={"include":[{"abi":"armeabi-v7a","host":"arm-linux-androideabi"}]}' >> "$GITHUB_OUTPUT"
+          else
+            echo 'matrix={"include":[{"abi":"arm64-v8a","host":"aarch64-linux-android"},{"abi":"armeabi-v7a","host":"arm-linux-androideabi"}]}' >> "$GITHUB_OUTPUT"
+          fi
+
+  build-apk:
+    needs: prepare-matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare-matrix.outputs.matrix) }}
+    env:
+      SDK_DIR: /home/runner/android-tools/android-sdk-linux
+      TARBALLS_DIR: /home/runner/android-tools/xbmc-tarballs
+      DEPENDS_PREFIX: /home/runner/android-tools/xbmc-depends
+      BUILD_DIR: /home/runner/kodi-build
+      INCLUDE_AH2: ${{ github.event_name == 'push' && 'true' || inputs.include_ah2 }}
+      SET_AH2_DEFAULT: ${{ github.event_name == 'push' && 'true' || inputs.set_ah2_default }}
+      DEFAULT_ZH_CN: ${{ github.event_name == 'push' && 'true' || inputs.default_zh_cn }}
+      INCLUDE_JELLYFIN: ${{ github.event_name == 'push' && 'true' || inputs.include_jellyfin }}
+      DEFAULT_HTTP_PROXY: ${{ github.event_name == 'push' && '192.168.88.3:7890' || inputs.http_proxy }}
+      ENABLE_HTTP_PROXY: ${{ github.event_name == 'push' && 'false' || inputs.enable_http_proxy }}
+
+    steps:
+      - name: 清理 Runner 磁盘空间
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 安装 Linux 交叉编译依赖与 JDK 21
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            autoconf automake bison build-essential bzip2 ccache curl flex gawk \
+            gettext git gperf lib32stdc++6 lib32z1 lib32z1-dev libcurl4-openssl-dev \
+            libtool m4 ninja-build openjdk-21-jdk-headless patch pkg-config unzip \
+            xz-utils zip zlib1g-dev
+          echo "JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64" >> "$GITHUB_ENV"
+          echo "/usr/lib/jvm/java-21-openjdk-amd64/bin" >> "$GITHUB_PATH"
+
+      - name: 安装 Android SDK 37 与 NDK r28c
+        run: |
+          mkdir -p "$SDK_DIR" "$TARBALLS_DIR" "$DEPENDS_PREFIX"
+          ZIP="/tmp/cmdline-tools.zip"
+          curl -4 -fL "https://dl.google.com/android/repository/commandlinetools-linux-15859902_latest.zip" -o "$ZIP" \
+            || curl -4 -fL "https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip" -o "$ZIP"
+          mkdir -p "$SDK_DIR/cmdline-tools"
+          unzip -q "$ZIP" -d "$SDK_DIR/cmdline-tools"
+          mv "$SDK_DIR/cmdline-tools/cmdline-tools" "$SDK_DIR/cmdline-tools/latest"
+          rm -f "$ZIP"
+
+          SDKM="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --sdk_root="$SDK_DIR" --licenses >/dev/null 2>&1 || true
+          yes | "$SDKM" --sdk_root="$SDK_DIR" --install \
+            "platform-tools" \
+            "platforms;android-37.0" \
+            "build-tools;37.0.0" \
+            "ndk;28.2.13676358"
+
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "$SDK_DIR/build-tools/37.0.0" >> "$GITHUB_PATH"
+          echo "$SDK_DIR/platform-tools" >> "$GITHUB_PATH"
+
+      - name: 配置 APK 签名密钥
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p "$HOME/.android"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$HOME/.android/release.keystore"
+            echo "KODI_ANDROID_STORE_FILE=$HOME/.android/release.keystore" >> "$GITHUB_ENV"
+            echo "KODI_ANDROID_STORE_PASSWORD=$STORE_PASS" >> "$GITHUB_ENV"
+            echo "KODI_ANDROID_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "KODI_ANDROID_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+          else
+            keytool -genkey -keystore "$HOME/.android/debug.keystore" -v \
+              -alias androiddebugkey -dname "CN=Android Debug,O=Android,C=US" \
+              -keypass android -storepass android -keyalg RSA -keysize 2048 -validity 10000
+          fi
+
+      - name: 缓存 Kodi 依赖源码包 (tarballs)
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.TARBALLS_DIR }}
+          key: kodi-tarballs-${{ hashFiles('tools/depends/target/**/Makefile', 'tools/depends/native/**/Makefile') }}
+          restore-keys: |
+            kodi-tarballs-
+
+      - name: 缓存交叉编译产物 (depends)
+        id: cache-depends
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.DEPENDS_PREFIX }}
+          key: kodi-piers-depends-${{ matrix.abi }}-${{ hashFiles('tools/depends/configure.ac', 'tools/depends/target/**/Makefile', 'tools/depends/native/**/Makefile') }}
+
+      - name: 缓存 ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: kodi-piers-ccache-${{ matrix.abi }}-${{ github.sha }}
+          restore-keys: |
+            kodi-piers-ccache-${{ matrix.abi }}-
+
+      - name: 配置并编译 Kodi 依赖库 (tools/depends)
+        run: |
+          cd tools/depends
+          ./bootstrap
+          ./configure \
+            --with-tarballs="$TARBALLS_DIR" \
+            --host="${{ matrix.host }}" \
+            --with-sdk-path="$SDK_DIR" \
+            --prefix="$DEPENDS_PREFIX" \
+            --enable-debug=no
+          if [ "${{ steps.cache-depends.outputs.cache-hit }}" != "true" ]; then
+            make -j"$(nproc)"
+          fi
+
+      - name: 动态集成皮肤、中文简体、Jellyfin（含 307 补丁）与默认代理
+        run: |
+          python3 - "$GITHUB_WORKSPACE" "$INCLUDE_AH2" "$SET_AH2_DEFAULT" "$DEFAULT_ZH_CN" "$INCLUDE_JELLYFIN" "$DEFAULT_HTTP_PROXY" "$ENABLE_HTTP_PROXY" <<'PY'
+          import gzip, os, py_compile, shutil, subprocess, sys, xml.etree.ElementTree as ET, zipfile
+
+          src_dir = sys.argv[1]
+          include_ah2 = (sys.argv[2].lower() == "true")
+          set_ah2_default = (sys.argv[3].lower() == "true") and include_ah2
+          default_zh_cn = (sys.argv[4].lower() == "true")
+          include_jellyfin = (sys.argv[5].lower() == "true")
+          default_http_proxy = sys.argv[6].strip()
+          enable_http_proxy = (sys.argv[7].lower() == "true")
+
+          addons_dir = os.path.join(src_dir, "addons")
+          cache_dir = "/tmp/kodi-custom-addons"
+          os.makedirs(cache_dir, exist_ok=True)
+
+          def download_file(url, dest):
+              tmp = dest + ".part"
+              subprocess.run(
+                  ["curl", "-4", "-fLsS", "--connect-timeout", "20", "--max-time", "180",
+                   "--retry", "5", "--retry-delay", "2", "-A", "Kodi/22.0", "-o", tmp, url],
+                  check=True,
+              )
+              os.replace(tmp, dest)
+
+          def extract_addon_zip(zpath, dest_dir):
+              if os.path.exists(dest_dir):
+                  shutil.rmtree(dest_dir)
+              os.makedirs(dest_dir, exist_ok=True)
+              with zipfile.ZipFile(zpath) as zf:
+                  xmls = [n for n in zf.namelist() if n == "addon.xml" or n.endswith("/addon.xml")]
+                  if not xmls:
+                      raise RuntimeError(f"No addon.xml found in {zpath}")
+                  xmls.sort(key=lambda s: s.count("/"))
+                  prefix = xmls[0][:-len("addon.xml")]
+                  for member in zf.infolist():
+                      if not member.filename.startswith(prefix):
+                          continue
+                      rel = member.filename[len(prefix):]
+                      if not rel or rel.startswith(".git") or rel.startswith(".github") or rel.startswith("__MACOSX"):
+                          continue
+                      target = os.path.join(dest_dir, rel)
+                      if member.is_dir():
+                          os.makedirs(target, exist_ok=True)
+                      else:
+                          os.makedirs(os.path.dirname(target), exist_ok=True)
+                          with zf.open(member) as sf, open(target, "wb") as df:
+                              shutil.copyfileobj(sf, df)
+              assert os.path.isfile(os.path.join(dest_dir, "addon.xml"))
+
+          queue = []
+          extra_addons = set()
+          skin_added = False
+
+          if include_ah2:
+              skin_zip = os.path.join(cache_dir, "skin.arctic.horizon.2-omega.zip")
+              download_file("https://github.com/jurialmunkey/skin.arctic.horizon.2/archive/refs/heads/omega.zip", skin_zip)
+              skin_dest = os.path.join(addons_dir, "skin.arctic.horizon.2")
+              extract_addon_zip(skin_zip, skin_dest)
+              skin_xml = ET.parse(os.path.join(skin_dest, "addon.xml")).getroot()
+              queue.extend(i.attrib["addon"] for i in skin_xml.findall("./requires/import") if i.attrib.get("optional", "false") != "true")
+              queue.append("repository.jurialmunkey")
+              skin_added = True
+
+          if default_zh_cn:
+              queue.append("resource.language.zh_cn")
+
+          if include_jellyfin:
+              jf_repo_zip = os.path.join(cache_dir, "repository.jellyfin.kodi.zip")
+              download_file("https://repo.jellyfin.org/releases/client/kodi/repository.jellyfin.kodi.zip", jf_repo_zip)
+              jf_repo_dir = os.path.join(addons_dir, "repository.jellyfin.kodi")
+              extract_addon_zip(jf_repo_zip, jf_repo_dir)
+              jf_repo_xml_path = os.path.join(jf_repo_dir, "addon.xml")
+              with open(jf_repo_xml_path, "r", encoding="utf-8") as f:
+                  jf_repo_xml = f.read()
+              jf_repo_xml = jf_repo_xml.replace(
+                  "https://repo.jellyfin.org/releases/client/kodi/addons.xml</info>",
+                  "https://repo.jellyfin.org/releases/client/kodi/py3/addons.xml</info>",
+              ).replace(
+                  "https://repo.jellyfin.org/releases/client/kodi/addons.xml.md5</checksum>",
+                  "https://repo.jellyfin.org/releases/client/kodi/py3/addons.xml.md5</checksum>",
+              ).replace(
+                  "https://repo.jellyfin.org/releases/client/kodi</datadir>",
+                  "https://repo.jellyfin.org/releases/client/kodi/py3</datadir>",
+              )
+              with open(jf_repo_xml_path, "w", encoding="utf-8") as f:
+                  f.write(jf_repo_xml)
+              extra_addons.add("repository.jellyfin.kodi")
+              queue.extend(["plugin.video.jellyfin", "plugin.video.jellycon"])
+
+          repo_defs = [
+              ("jellyfin-py3",
+               "https://repo.jellyfin.org/releases/client/kodi/py3/addons.xml",
+               "https://repo.jellyfin.org/releases/client/kodi/py3/{id}/{id}-{ver}.zip"),
+              ("jurialmunkey",
+               "https://raw.githubusercontent.com/jurialmunkey/repository.jurialmunkey/master/repo/zips/addons.xml",
+               "https://raw.githubusercontent.com/jurialmunkey/repository.jurialmunkey/master/repo/zips/{id}/{id}-{ver}.zip"),
+              ("kodi-omega",
+               "https://mirrors.kodi.tv/addons/omega/addons.xml.gz",
+               "https://mirrors.kodi.tv/addons/omega/{id}/{id}-{ver}.zip"),
+          ]
+
+          catalog = {}
+          if queue:
+              for name, idx_url, zip_tmpl in repo_defs:
+                  idx_file = os.path.join(cache_dir, f"index-{name}" + (".xml.gz" if idx_url.endswith(".gz") else ".xml"))
+                  download_file(idx_url, idx_file)
+                  with open(idx_file, "rb") as f:
+                      raw = f.read()
+                  if idx_file.endswith(".gz"):
+                      raw = gzip.decompress(raw)
+                  root = ET.fromstring(raw)
+                  for a in root.findall("addon"):
+                      aid = a.attrib["id"]
+                      if aid not in catalog:
+                          subdeps = [(i.attrib["addon"], i.attrib.get("optional", "false")) for i in a.findall("./requires/import")]
+                          catalog[aid] = (name, a.attrib["version"], zip_tmpl, subdeps)
+
+          builtin = {
+              "xbmc.gui", "xbmc.python", "xbmc.addon", "xbmc.core", "xbmc.json", "xbmc.metadata",
+              "kodi.resource", "script.module.pil", "script.module.pycryptodome",
+          }
+
+          resolved = {}
+          while queue:
+              aid = queue.pop(0)
+              if aid in builtin or aid in resolved:
+                  continue
+              if aid not in catalog:
+                  raise RuntimeError(f"Missing dependency: {aid}")
+              rname, ver, ztmpl, subdeps = catalog[aid]
+              resolved[aid] = (rname, ver, ztmpl.format(id=aid, ver=ver))
+              for sid, sopt in subdeps:
+                  if sopt != "true" and sid not in builtin and sid not in resolved:
+                      queue.append(sid)
+
+          for aid in sorted(resolved):
+              rname, ver, url = resolved[aid]
+              zpath = os.path.join(cache_dir, f"{aid}-{ver}.zip")
+              print(f"Downloading {aid} {ver} ({rname})", flush=True)
+              download_file(url, zpath)
+              extract_addon_zip(zpath, os.path.join(addons_dir, aid))
+
+          # 为 script.module.requests 打 307 保留 Authorization + 自动读取 Kodi 代理补丁
+          req_sess_path = os.path.join(addons_dir, "script.module.requests/lib/requests/sessions.py")
+          if os.path.isfile(req_sess_path):
+              with open(req_sess_path, "r", encoding="utf-8") as f:
+                  req_sess = f.read()
+              if "if response.status_code == 307:" not in req_sess:
+                  old_block = (
+                      '        if "Authorization" in headers and self.should_strip_auth(\n'
+                      '            response.request.url, url\n'
+                      '        ):'
+                  )
+                  new_block = (
+                      '        if response.status_code == 307:\n'
+                      '            return\n'
+                      '\n'
+                      '        if "Authorization" in headers and self.should_strip_auth(\n'
+                      '            response.request.url, url\n'
+                      '        ):'
+                  )
+                  assert old_block in req_sess, "Failed to patch requests sessions.py"
+                  req_sess = req_sess.replace(old_block, new_block, 1)
+
+              proxy_helper = '''
+          _KODI_PROXY_CACHE = [0.0, {}]
+
+
+          def _is_local_host(host):
+              if not host:
+                  return True
+              h = host.lower().strip("[]")
+              if h in ("localhost", "127.0.0.1", "::1") or h.endswith(".local"):
+                  return True
+              try:
+                  import ipaddress
+                  ip = ipaddress.ip_address(h)
+                  return ip.is_private or ip.is_loopback or ip.is_link_local
+              except Exception:
+                  return False
+
+
+          def _get_kodi_proxies(url):
+              """自动读取 Kodi 网络代理设置供 Python 插件使用（跳过局域网与回环地址）。"""
+              try:
+                  from urllib.parse import quote, urlsplit
+                  if _is_local_host(urlsplit(url).hostname):
+                      return {}
+                  now = time.monotonic() if hasattr(time, "monotonic") else time.time()
+                  if now - _KODI_PROXY_CACHE[0] < 5.0:
+                      return dict(_KODI_PROXY_CACHE[1])
+                  import json, xbmc
+                  req = json.dumps([
+                      {"jsonrpc": "2.0", "id": 1, "method": "Settings.GetSettingValue", "params": {"setting": "network.usehttpproxy"}},
+                      {"jsonrpc": "2.0", "id": 2, "method": "Settings.GetSettingValue", "params": {"setting": "network.httpproxytype"}},
+                      {"jsonrpc": "2.0", "id": 3, "method": "Settings.GetSettingValue", "params": {"setting": "network.httpproxyserver"}},
+                      {"jsonrpc": "2.0", "id": 4, "method": "Settings.GetSettingValue", "params": {"setting": "network.httpproxyport"}},
+                      {"jsonrpc": "2.0", "id": 5, "method": "Settings.GetSettingValue", "params": {"setting": "network.httpproxyusername"}},
+                      {"jsonrpc": "2.0", "id": 6, "method": "Settings.GetSettingValue", "params": {"setting": "network.httpproxypassword"}},
+                  ])
+                  res = json.loads(xbmc.executeJSONRPC(req))
+                  vals = {item["id"]: item.get("result", {}).get("value") for item in res if isinstance(item, dict)}
+                  proxies = {}
+                  if vals.get(1) and vals.get(3) and vals.get(4):
+                      scheme_map = {0: "http", 1: "socks4", 2: "socks4a", 3: "socks5", 4: "socks5h", 5: "https"}
+                      scheme = scheme_map.get(vals.get(2), "http")
+                      auth = ""
+                      if vals.get(5):
+                          auth = quote(str(vals[5]), safe="")
+                          if vals.get(6):
+                              auth += ":" + quote(str(vals[6]), safe="")
+                          auth += "@"
+                      proxy_url = f"{scheme}://{auth}{vals[3]}:{vals[4]}"
+                      proxies = {"http": proxy_url, "https": proxy_url}
+                  _KODI_PROXY_CACHE[0] = now
+                  _KODI_PROXY_CACHE[1] = proxies
+                  return dict(proxies)
+              except Exception:
+                  return {}
+          '''
+              import textwrap
+              if "def _get_kodi_proxies(" not in req_sess:
+                  anchor_class = "class SessionRedirectMixin:"
+                  assert anchor_class in req_sess, "Failed to find SessionRedirectMixin"
+                  req_sess = req_sess.replace(anchor_class, textwrap.dedent(proxy_helper) + "\n\n" + anchor_class, 1)
+              if "_get_kodi_proxies(url)" not in req_sess:
+                  old_merge = (
+                      '            env_proxies = get_environ_proxies(url, no_proxy=no_proxy)\n'
+                      '            for (k, v) in env_proxies.items():\n'
+                      '                proxies.setdefault(k, v)'
+                  )
+                  new_merge = (
+                      '            env_proxies = get_environ_proxies(url, no_proxy=no_proxy)\n'
+                      '            if not env_proxies:\n'
+                      '                env_proxies = _get_kodi_proxies(url)\n'
+                      '            if proxies is None:\n'
+                      '                proxies = {}\n'
+                      '            for (k, v) in env_proxies.items():\n'
+                      '                proxies.setdefault(k, v)'
+                  )
+                  assert old_merge in req_sess, "Failed to find env_proxies merge block"
+                  req_sess = req_sess.replace(old_merge, new_merge, 1)
+              with open(req_sess_path, "w", encoding="utf-8") as f:
+                  f.write(req_sess)
+              py_compile.compile(req_sess_path, doraise=True)
+
+          # 为 Jellyfin 与 JellyCon 插件打 307 动态端口与双协议回退补丁
+          if include_jellyfin:
+              jf_api_path = os.path.join(addons_dir, "plugin.video.jellyfin/jellyfin_kodi/jellyfin/api.py")
+              with open(jf_api_path, "r", encoding="utf-8") as f:
+                  jf_api = f.read()
+              old_check = (
+                  '        response = self.send_request(server_address, "system/info/public")\n'
+                  '        return response.url.replace("/system/info/public", "")'
+              )
+              new_check = (
+                  '        response = self.send_request(server_address, "system/info/public")\n'
+                  '        if any(r.status_code == 307 for r in getattr(response, "history", [])):\n'
+                  '            return server_address\n'
+                  '        return response.url.replace("/system/info/public", "")'
+              )
+              assert old_check in jf_api, "Failed to patch jellyfin api.py"
+              jf_api = jf_api.replace(old_check, new_check, 1)
+              if "self.default_timeout = 5" in jf_api:
+                  jf_api = jf_api.replace("self.default_timeout = 5", "self.default_timeout = 10", 1)
+              with open(jf_api_path, "w", encoding="utf-8") as f:
+                  f.write(jf_api)
+              py_compile.compile(jf_api_path, doraise=True)
+
+              jf_cm_path = os.path.join(addons_dir, "plugin.video.jellyfin/jellyfin_kodi/jellyfin/connection_manager.py")
+              with open(jf_cm_path, "r", encoding="utf-8") as f:
+                  jf_cm = f.read()
+              old_connect = (
+                  '    def connect_to_address(self, address, options={}):\n'
+                  '\n'
+                  '        if not address:\n'
+                  '            return False\n'
+                  '\n'
+                  '        address = self._normalize_address(address)\n'
+                  '\n'
+                  '        try:\n'
+                  '            response_url = self.API.check_redirect(address)\n'
+                  '            if address != response_url:\n'
+                  '                address = response_url\n'
+                  '            LOG.info("connectToAddress %s succeeded", address)\n'
+                  '            server = {\n'
+                  '                "address": address,\n'
+                  '            }\n'
+                  '            server = self.connect_to_server(server, options)\n'
+                  '            if server is False:\n'
+                  '                LOG.error("connectToAddress %s failed", address)\n'
+                  '                return {"State": CONNECTION_STATE["Unavailable"]}\n'
+                  '\n'
+                  '            return server\n'
+                  '        except Exception as error:\n'
+                  '            LOG.exception(error)\n'
+                  '            LOG.error("connectToAddress %s failed", address)\n'
+                  '            return {"State": CONNECTION_STATE["Unavailable"]}'
+              )
+              new_connect = (
+                  '    def connect_to_address(self, address, options={}):\n'
+                  '\n'
+                  '        if not address:\n'
+                  '            return False\n'
+                  '\n'
+                  '        raw_address = address.strip()\n'
+                  '        if "://" not in raw_address:\n'
+                  '            use_proxy = False\n'
+                  '            try:\n'
+                  '                from requests import sessions as req_sessions\n'
+                  '                if hasattr(req_sessions, "_get_kodi_proxies"):\n'
+                  '                    use_proxy = bool(req_sessions._get_kodi_proxies("https://" + raw_address))\n'
+                  '            except Exception:\n'
+                  '                use_proxy = False\n'
+                  '            schemes = ("https://", "http://") if use_proxy else ("http://", "https://")\n'
+                  '            candidates = [self._normalize_address(s + raw_address) for s in schemes]\n'
+                  '        else:\n'
+                  '            candidates = [self._normalize_address(raw_address)]\n'
+                  '\n'
+                  '        for candidate in candidates:\n'
+                  '            try:\n'
+                  '                response_url = self.API.check_redirect(candidate)\n'
+                  '                if candidate != response_url:\n'
+                  '                    candidate = response_url\n'
+                  '                LOG.info("connectToAddress %s succeeded", candidate)\n'
+                  '                server = {\n'
+                  '                    "address": candidate,\n'
+                  '                }\n'
+                  '                server = self.connect_to_server(server, options)\n'
+                  '                if server is False or (\n'
+                  '                    isinstance(server, dict)\n'
+                  '                    and server.get("State") == CONNECTION_STATE["Unavailable"]\n'
+                  '                ):\n'
+                  '                    LOG.error("connectToAddress %s failed", candidate)\n'
+                  '                    continue\n'
+                  '\n'
+                  '                return server\n'
+                  '            except Exception as error:\n'
+                  '                LOG.exception(error)\n'
+                  '                LOG.error("connectToAddress %s failed", candidate)\n'
+                  '\n'
+                  '        return {"State": CONNECTION_STATE["Unavailable"]}'
+              )
+              assert old_connect in jf_cm, "Failed to patch jellyfin connection_manager.py"
+              jf_cm = jf_cm.replace(old_connect, new_connect, 1)
+              with open(jf_cm_path, "w", encoding="utf-8") as f:
+                  f.write(jf_cm)
+              py_compile.compile(jf_cm_path, doraise=True)
+
+              jf_ws_path = os.path.join(addons_dir, "plugin.video.jellyfin/jellyfin_kodi/jellyfin/ws_client.py")
+              with open(jf_ws_path, "r", encoding="utf-8") as f:
+                  jf_ws = f.read()
+              old_ws = (
+                  '        server = self.client.config.data["auth.server"]\n'
+                  '        server = (\n'
+                  '            server.replace("https://", "wss://")\n'
+                  '            if server.startswith("https")\n'
+                  '            else server.replace("http://", "ws://")\n'
+                  '        )\n'
+                  '        wsc_url = "%s/socket" % server\n'
+                  '        # Build authorization header for websocket connection\n'
+                  '        auth_params = {}\n'
+                  '        if "app.device_name" in self.client.config.data:\n'
+                  '            auth_params.update(\n'
+                  '                {\n'
+                  '                    "Client": self.client.config.data["app.name"],\n'
+                  '                    "Device": self.client.config.data["app.device_name"],\n'
+                  '                    "DeviceId": self.client.config.data["app.device_id"],\n'
+                  '                    "Version": self.client.config.data["app.version"],\n'
+                  '                }\n'
+                  '            )\n'
+                  '        if "auth.token" in self.client.config.data:\n'
+                  '            auth_params["Token"] = self.client.config.data["auth.token"]\n'
+                  '        auth_line = ", ".join(f\'{k}="{v}"\' for k, v in auth_params.items())\n'
+                  '        ws_headers = {"Authorization": f"MediaBrowser {auth_line}"}\n'
+                  '\n'
+                  '        LOG.info("Websocket url: %s", wsc_url)\n'
+                  '\n'
+                  '        self.wsc = websocket.WebSocketApp(\n'
+                  '            wsc_url,\n'
+                  '            header=ws_headers,\n'
+                  '            on_open=lambda ws: self.on_open(ws),\n'
+                  '            on_message=lambda ws, message: self.on_message(ws, message),\n'
+                  '            on_error=lambda ws, error: self.on_error(ws, error),\n'
+                  '        )\n'
+                  '\n'
+                  '        while not self.stop:\n'
+                  '\n'
+                  '            self.wsc.run_forever(ping_interval=10, reconnect=10)'
+              )
+              new_ws = (
+                  '        def _resolve_307_server(base_url):\n'
+                  '            try:\n'
+                  '                import requests\n'
+                  '                from urllib.parse import urljoin, urlsplit\n'
+                  '                verify_ssl = self.client.config.data.get("auth.ssl", False)\n'
+                  '                alt_url = (\n'
+                  '                    "https://" + base_url[7:] if base_url.startswith("http://")\n'
+                  '                    else ("http://" + base_url[8:] if base_url.startswith("https://") else None)\n'
+                  '                )\n'
+                  '                for candidate in ([base_url, alt_url] if alt_url else [base_url]):\n'
+                  '                    probe = candidate.rstrip("/") + "/System/Info/Public"\n'
+                  '                    cur_base = candidate\n'
+                  '                    ok = False\n'
+                  '                    try:\n'
+                  '                        for _ in range(5):\n'
+                  '                            resp = requests.head(probe, allow_redirects=False, timeout=10, verify=verify_ssl)\n'
+                  '                            if resp.status_code == 307 and "Location" in resp.headers:\n'
+                  '                                probe = urljoin(probe, resp.headers["Location"])\n'
+                  '                                parts = urlsplit(probe)\n'
+                  '                                cur_base = f"{parts.scheme}://{parts.netloc}"\n'
+                  '                                ok = True\n'
+                  '                            elif resp.status_code < 400:\n'
+                  '                                ok = True\n'
+                  '                                break\n'
+                  '                            else:\n'
+                  '                                break\n'
+                  '                    except Exception:\n'
+                  '                        continue\n'
+                  '                    if ok:\n'
+                  '                        return cur_base\n'
+                  '            except Exception as err:\n'
+                  '                LOG.warning("Failed to resolve 307 websocket server: %s", err)\n'
+                  '            return base_url\n'
+                  '\n'
+                  '        auth_params = {}\n'
+                  '        if "app.device_name" in self.client.config.data:\n'
+                  '            auth_params.update(\n'
+                  '                {\n'
+                  '                    "Client": self.client.config.data["app.name"],\n'
+                  '                    "Device": self.client.config.data["app.device_name"],\n'
+                  '                    "DeviceId": self.client.config.data["app.device_id"],\n'
+                  '                    "Version": self.client.config.data["app.version"],\n'
+                  '                }\n'
+                  '            )\n'
+                  '        if "auth.token" in self.client.config.data:\n'
+                  '            auth_params["Token"] = self.client.config.data["auth.token"]\n'
+                  '        auth_line = ", ".join(f\'{k}="{v}"\' for k, v in auth_params.items())\n'
+                  '        ws_headers = {"Authorization": f"MediaBrowser {auth_line}"}\n'
+                  '\n'
+                  '        while not self.stop:\n'
+                  '            server = _resolve_307_server(self.client.config.data["auth.server"])\n'
+                  '            server = (\n'
+                  '                server.replace("https://", "wss://")\n'
+                  '                if server.startswith("https")\n'
+                  '                else server.replace("http://", "ws://")\n'
+                  '            )\n'
+                  '            wsc_url = "%s/socket" % server\n'
+                  '            LOG.info("Websocket url: %s", wsc_url)\n'
+                  '            self.wsc = websocket.WebSocketApp(\n'
+                  '                wsc_url,\n'
+                  '                header=ws_headers,\n'
+                  '                on_open=lambda ws: self.on_open(ws),\n'
+                  '                on_message=lambda ws, message: self.on_message(ws, message),\n'
+                  '                on_error=lambda ws, error: self.on_error(ws, error),\n'
+                  '            )\n'
+                  '            self.wsc.run_forever(ping_interval=10)'
+              )
+              assert old_ws in jf_ws, "Failed to patch jellyfin ws_client.py"
+              jf_ws = jf_ws.replace(old_ws, new_ws, 1)
+              with open(jf_ws_path, "w", encoding="utf-8") as f:
+                  f.write(jf_ws)
+              py_compile.compile(jf_ws_path, doraise=True)
+
+              jc_ws_path = os.path.join(addons_dir, "plugin.video.jellycon/resources/lib/websocket_client.py")
+              with open(jc_ws_path, "r", encoding="utf-8") as f:
+                  jc_ws = f.read()
+              old_jc_ws = (
+                  "        server = settings.getSetting('server_address')\n"
+                  '        if "https://" in server:\n'
+                  "            server = server.replace('https://', 'wss://')\n"
+                  "        else:\n"
+                  "            server = server.replace('http://', 'ws://')\n"
+                  "\n"
+                  '        websocket_url = "{}/socket".format(server)\n'
+                  '        log.debug("websocket url: {0}".format(websocket_url))\n'
+                  "\n"
+                  "        headers = self.api.headers\n"
+                  "        self._client = websocket.WebSocketApp(\n"
+                  "            websocket_url,\n"
+                  "            header=headers,\n"
+                  "            on_open=lambda ws: self.on_open(ws),\n"
+                  "            on_message=lambda ws, message: self.on_message(ws, message),\n"
+                  "            on_error=lambda ws, error: self.on_error(ws, error))\n"
+                  "\n"
+                  '        log.debug("Starting WebSocketClient")\n'
+                  "\n"
+                  "        while not self.monitor.abortRequested():\n"
+                  "\n"
+                  "            self._client.run_forever(reconnect=30)"
+              )
+              new_jc_ws = (
+                  "        def _resolve_307_server(base_url):\n"
+                  "            try:\n"
+                  "                import requests\n"
+                  "                from urllib.parse import urljoin, urlsplit\n"
+                  "                verify_cert = settings.getSetting('verify_cert') == 'true'\n"
+                  '                alt_url = (\n'
+                  '                    "https://" + base_url[7:] if base_url.startswith("http://")\n'
+                  '                    else ("http://" + base_url[8:] if base_url.startswith("https://") else None)\n'
+                  '                )\n'
+                  '                for candidate in ([base_url, alt_url] if alt_url else [base_url]):\n'
+                  '                    probe = candidate.rstrip("/") + "/System/Info/Public"\n'
+                  '                    cur_base = candidate\n'
+                  '                    ok = False\n'
+                  '                    try:\n'
+                  '                        for _ in range(5):\n'
+                  '                            resp = requests.head(probe, allow_redirects=False, timeout=10, verify=verify_cert)\n'
+                  '                            if resp.status_code == 307 and "Location" in resp.headers:\n'
+                  '                                probe = urljoin(probe, resp.headers["Location"])\n'
+                  '                                parts = urlsplit(probe)\n'
+                  '                                cur_base = f"{parts.scheme}://{parts.netloc}"\n'
+                  '                                ok = True\n'
+                  '                            elif resp.status_code < 400:\n'
+                  '                                ok = True\n'
+                  '                                break\n'
+                  '                            else:\n'
+                  '                                break\n'
+                  '                    except Exception:\n'
+                  '                        continue\n'
+                  '                    if ok:\n'
+                  '                        return cur_base\n'
+                  "            except Exception:\n"
+                  "                pass\n"
+                  "            return base_url\n"
+                  "\n"
+                  '        log.debug("Starting WebSocketClient")\n'
+                  "\n"
+                  "        while not self.monitor.abortRequested():\n"
+                  "            server = _resolve_307_server(settings.getSetting('server_address'))\n"
+                  '            if "https://" in server:\n'
+                  "                server = server.replace('https://', 'wss://')\n"
+                  "            else:\n"
+                  "                server = server.replace('http://', 'ws://')\n"
+                  '            websocket_url = "{}/socket".format(server)\n'
+                  '            log.debug("websocket url: {0}".format(websocket_url))\n'
+                  "            headers = self.api.headers\n"
+                  "            self._client = websocket.WebSocketApp(\n"
+                  "                websocket_url,\n"
+                  "                header=headers,\n"
+                  "                on_open=lambda ws: self.on_open(ws),\n"
+                  "                on_message=lambda ws, message: self.on_message(ws, message),\n"
+                  "                on_error=lambda ws, error: self.on_error(ws, error))\n"
+                  "            self._client.run_forever()"
+              )
+              assert old_jc_ws in jc_ws, "Failed to patch jellycon websocket_client.py"
+              jc_ws = jc_ws.replace(old_jc_ws, new_jc_ws, 1)
+              with open(jc_ws_path, "w", encoding="utf-8") as f:
+                  f.write(jc_ws)
+              py_compile.compile(jc_ws_path, doraise=True)
+
+              # 避免未配置 JellyCon 时每次启动弹出“未检测到 Jellyfin 服务器”弹窗
+              jc_svc_path = os.path.join(addons_dir, "plugin.video.jellycon/service.py")
+              with open(jc_svc_path, "r", encoding="utf-8") as f:
+                  jc_svc = f.read()
+              old_jc_check = "check_server()\n"
+              if "skipping startup prompt" not in jc_svc:
+                  assert old_jc_check in jc_svc, "Failed to patch jellycon service.py"
+                  jc_svc = jc_svc.replace(
+                      old_jc_check,
+                      "if not settings.getSetting('server_address'):\n"
+                      "    log.debug('JellyCon server_address not configured; skipping startup prompt')\n"
+                      "    raise SystemExit(0)\n"
+                      "\n"
+                      "check_server()\n",
+                      1,
+                  )
+                  with open(jc_svc_path, "w", encoding="utf-8") as f:
+                      f.write(jc_svc)
+              py_compile.compile(jc_svc_path, doraise=True)
+
+              # 清理构建期语法检查生成的 __pycache__ 与 .pyc，防止跨 Python 版本字节码混入 APK
+              for root_dir, dirnames, filenames in os.walk(addons_dir):
+                  for dname in list(dirnames):
+                      if dname == "__pycache__":
+                          shutil.rmtree(os.path.join(root_dir, dname), ignore_errors=True)
+                          dirnames.remove(dname)
+                  for fname in filenames:
+                      if fname.endswith(".pyc"):
+                          os.remove(os.path.join(root_dir, fname))
+
+          # 更新 CMakeLists.txt
+          if skin_added:
+              cm_path = os.path.join(src_dir, "CMakeLists.txt")
+              with open(cm_path, "r", encoding="utf-8") as f:
+                  cm = f.read()
+              skin_line = 'list(APPEND SKINS "${CMAKE_SOURCE_DIR}/addons/skin.arctic.horizon.2\\;${CMAKE_SOURCE_DIR}")'
+              anchor = 'list(APPEND SKINS "${CMAKE_SOURCE_DIR}/addons/skin.estuary\\;${CMAKE_SOURCE_DIR}")'
+              if skin_line not in cm:
+                  cm = cm.replace(anchor, anchor + "\n" + skin_line, 1)
+                  with open(cm_path, "w", encoding="utf-8") as f:
+                      f.write(cm)
+
+          all_non_skin = sorted(set(resolved.keys()) | extra_addons)
+
+          # 更新 cmake/installdata/common/addons.txt
+          addons_txt = os.path.join(src_dir, "cmake/installdata/common/addons.txt")
+          with open(addons_txt, "r", encoding="utf-8") as f:
+              lines = [l.rstrip("\n") for l in f]
+          existing = set(lines)
+          for aid in all_non_skin:
+              entry = f"addons/{aid}/*"
+              if entry not in existing:
+                  lines.append(entry)
+                  existing.add(entry)
+          with open(addons_txt, "w", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+
+          # 更新 system/addon-manifest.xml
+          manifest_path = os.path.join(src_dir, "system/addon-manifest.xml")
+          with open(manifest_path, "r", encoding="utf-8") as f:
+              manifest = f.read()
+          to_manifest = (["skin.arctic.horizon.2"] if skin_added else []) + all_non_skin
+          block = ""
+          for aid in to_manifest:
+              if f">{aid}</addon>" not in manifest:
+                  block += f"  <addon>{aid}</addon>\n"
+          if block:
+              manifest = manifest.replace("</addons>", block + "</addons>", 1)
+              with open(manifest_path, "w", encoding="utf-8") as f:
+                  f.write(manifest)
+
+          # 更新默认皮肤、字体、简体中文与 HTTP 代理
+          settings_path = os.path.join(src_dir, "system/settings/settings.xml")
+          with open(settings_path, "r", encoding="utf-8") as f:
+              settings = f.read()
+
+          repls = []
+          if set_ah2_default:
+              repls.append((
+                  '<setting id="lookandfeel.skin" type="addon" label="166" help="36103">\n          <level>0</level>\n          <default>skin.estuary</default>',
+                  '<setting id="lookandfeel.skin" type="addon" label="166" help="36103">\n          <level>0</level>\n          <default>skin.arctic.horizon.2</default>',
+              ))
+              if default_zh_cn:
+                  repls.append((
+                      '<setting id="lookandfeel.font" type="string" parent="lookandfeel.skin" label="13303" help="36107">\n          <level>1</level>\n          <default>Default</default>',
+                      '<setting id="lookandfeel.font" type="string" parent="lookandfeel.skin" label="13303" help="36107">\n          <level>1</level>\n          <default>CJK - Chinese / Japanese / Korean</default>',
+                  ))
+          if default_zh_cn:
+              repls.append((
+                  '<setting id="locale.language" type="addon" label="248" help="36114">\n          <level>0</level>\n          <default>resource.language.en_gb</default>',
+                  '<setting id="locale.language" type="addon" label="248" help="36114">\n          <level>0</level>\n          <default>resource.language.zh_cn</default>',
+              ))
+          if default_http_proxy and ":" in default_http_proxy:
+              proxy_host, proxy_port = default_http_proxy.rsplit(":", 1)
+              if enable_http_proxy:
+                  repls.append((
+                      '<setting id="network.usehttpproxy" type="boolean" label="708" help="36380">\n          <level>1</level>\n          <default>false</default>',
+                      '<setting id="network.usehttpproxy" type="boolean" label="708" help="36380">\n          <level>1</level>\n          <default>true</default>',
+                  ))
+              repls.extend([
+                  (
+                      '<setting id="network.httpproxyserver" type="string" parent="network.usehttpproxy" label="706" help="36382">\n          <level>1</level>\n          <default></default>',
+                      f'<setting id="network.httpproxyserver" type="string" parent="network.usehttpproxy" label="706" help="36382">\n          <level>1</level>\n          <default>{proxy_host}</default>',
+                  ),
+                  (
+                      '<setting id="network.httpproxyport" type="integer" parent="network.usehttpproxy" label="730" help="36383">\n          <level>1</level>\n          <default>8080</default>',
+                      f'<setting id="network.httpproxyport" type="integer" parent="network.usehttpproxy" label="730" help="36383">\n          <level>1</level>\n          <default>{proxy_port}</default>',
+                  ),
+              ])
+
+          for old, new in repls:
+              assert old in settings, f"Failed to locate setting block:\n{old}"
+              settings = settings.replace(old, new, 1)
+          with open(settings_path, "w", encoding="utf-8") as f:
+              f.write(settings)
+
+          print(f"Custom bundling done: ah2={skin_added}, zh_cn={default_zh_cn}, jellyfin={include_jellyfin}, proxy={default_http_proxy}, enable_proxy={enable_http_proxy}")
+          PY
+
+      - name: 编译 Kodi 并打包 APK
+        run: |
+          # 避免缓存的 depends 中残留上次 CMake 安装的 crossguid，导致 FindCrossGUID 遗漏 GUID_ANDROID
+          rm -rf "$DEPENDS_PREFIX"/*/lib/cmake/crossguid \
+                 "$DEPENDS_PREFIX"/*/lib/pkgconfig/crossguid*.pc \
+                 "$DEPENDS_PREFIX"/*/include/crossguid \
+                 "$DEPENDS_PREFIX"/*/lib/libcrossguid*
+          mkdir -p "$BUILD_DIR"
+          make -C tools/depends/target/cmakebuildsys BUILD_DIR="$BUILD_DIR"
+          cd "$BUILD_DIR"
+          make -j"$(nproc)"
+          GRADLE_OPTS="-Djava.net.preferIPv4Stack=true" make apk
+
+      - name: 校验并重命名 APK
+        id: verify-apk
+        run: |
+          SRC_APK="$(find "$GITHUB_WORKSPACE" -maxdepth 1 -name 'kodiapp-*.apk' -type f | head -n 1)"
+          test -f "$SRC_APK"
+          apksigner verify --verbose "$SRC_APK"
+
+          SUFFIX=""
+          if [ "$INCLUDE_AH2" = "true" ]; then
+            SUFFIX="-ah2"
+          fi
+          OUT_NAME="kodiapp-${{ matrix.abi }}-release${SUFFIX}.apk"
+          OUT_PATH="$GITHUB_WORKSPACE/dist/$OUT_NAME"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp -f "$SRC_APK" "$OUT_PATH"
+          ls -lh "$OUT_PATH"
+          echo "apk_path=$OUT_PATH" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$OUT_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: 上传 APK 构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.verify-apk.outputs.apk_name }}
+          path: ${{ steps.verify-apk.outputs.apk_path }}
+          retention-days: 30
+
+  publish-release:
+    needs: build-apk
+    if: github.event_name == 'push' || inputs.create_release == true
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 下载全部 APK 产物
+        uses: actions/download-artifact@v4
+        with:
+          path: ./release-assets
+          merge-multiple: true
+
+      - name: 创建或更新 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="build-$(date +%Y%m%d)-${GITHUB_SHA::7}"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" ./release-assets/*.apk --clobber
+          else
+            gh release create "$TAG" ./release-assets/*.apk \
+              --target "$GITHUB_SHA" \
+              --title "Kodi Android ($TAG)" \
+              --notes "自动构建的 Kodi Android Release APK（含 HTTP 307 重定向支持）。"
+          fi

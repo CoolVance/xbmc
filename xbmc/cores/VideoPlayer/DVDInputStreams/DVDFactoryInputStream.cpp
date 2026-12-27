@@ -21,6 +21,7 @@
 #include "InputStreamMultiSource.h"
 #include "InputStreamPVRChannel.h"
 #include "InputStreamPVRRecording.h"
+#include "PasswordManager.h"
 #include "ServiceBroker.h"
 #include "URL.h"
 #include "Util.h"
@@ -149,8 +150,19 @@ std::shared_ptr<CDVDInputStream> CDVDFactoryInputStream::CreateInputStream(IVide
         {
           CURL finalUrl(curlFile.GetURL());
           finalUrl.SetProtocolOptions(origUrl.GetProtocolOptions());
-          finalUrl.SetUserName(origUrl.GetUserName());
-          finalUrl.SetPassword(origUrl.GetPassWord());
+          if (!origUrl.GetUserName().empty())
+          {
+            finalUrl.SetUserName(origUrl.GetUserName());
+            finalUrl.SetPassword(origUrl.GetPassWord());
+          }
+          else if (curlFile.WasRedirected307())
+          {
+            // 仅在纯 307 重定向时同步 passwords.xml 中保存的凭据，避免 302 跳转泄露给第三方站点
+            CURL authOrigUrl(origUrl);
+            CPasswordManager::GetInstance().AuthenticateURL(authOrigUrl);
+            finalUrl.SetUserName(authOrigUrl.GetUserName());
+            finalUrl.SetPassword(authOrigUrl.GetPassWord());
+          }
           finalFileitem.SetDynPath(finalUrl.Get());
         }
         curlFile.Close();

@@ -377,6 +377,7 @@ jobs:
       - name: 创建或更新 GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           TAG="${GITHUB_REF_NAME}"
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
@@ -386,6 +387,7 @@ jobs:
             gh release upload "$TAG" ./release-assets/*.apk --clobber
           else
             gh release create "$TAG" ./release-assets/*.apk \
+              --target "$GITHUB_SHA" \
               --title "Kodi Android ($TAG)" \
               --notes "自动构建的 Kodi Android Release APK（含 HTTP 307 重定向支持）。"
           fi

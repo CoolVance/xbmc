@@ -1,0 +1,391 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: '目标架构 (arm64-v8a=64位, armeabi-v7a=32位, both=双架构)'
+        required: true
+        default: 'arm64-v8a'
+        type: choice
+        options:
+          - arm64-v8a
+          - armeabi-v7a
+          - both
+      include_ah2:
+        description: '集成 Arctic Horizon 2 皮肤及全部依赖插件'
+        required: true
+        default: true
+        type: boolean
+      set_ah2_default:
+        description: '将 Arctic Horizon 2 设为启动默认皮肤'
+        required: true
+        default: true
+        type: boolean
+      create_release:
+        description: '自动发布到 GitHub Release'
+        required: true
+        default: false
+        type: boolean
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-matrix:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - id: set-matrix
+        shell: bash
+        run: |
+          ABI="${{ inputs.abi || 'both' }}"
+          if [ "$ABI" = "arm64-v8a" ]; then
+            echo 'matrix={"include":[{"abi":"arm64-v8a","host":"aarch64-linux-android"}]}' >> "$GITHUB_OUTPUT"
+          elif [ "$ABI" = "armeabi-v7a" ]; then
+            echo 'matrix={"include":[{"abi":"armeabi-v7a","host":"arm-linux-androideabi"}]}' >> "$GITHUB_OUTPUT"
+          else
+            echo 'matrix={"include":[{"abi":"arm64-v8a","host":"aarch64-linux-android"},{"abi":"armeabi-v7a","host":"arm-linux-androideabi"}]}' >> "$GITHUB_OUTPUT"
+          fi
+
+  build-apk:
+    needs: prepare-matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare-matrix.outputs.matrix) }}
+    env:
+      SDK_DIR: /home/runner/android-tools/android-sdk-linux
+      TARBALLS_DIR: /home/runner/android-tools/xbmc-tarballs
+      DEPENDS_PREFIX: /home/runner/android-tools/xbmc-depends
+      BUILD_DIR: /home/runner/kodi-build
+      INCLUDE_AH2: ${{ github.event_name == 'push' && 'true' || inputs.include_ah2 }}
+      SET_AH2_DEFAULT: ${{ github.event_name == 'push' && 'true' || inputs.set_ah2_default }}
+
+    steps:
+      - name: 清理 Runner 磁盘空间
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 安装 Linux 交叉编译依赖与 JDK 21
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            autoconf automake bison build-essential bzip2 ccache curl flex gawk \
+            gettext git gperf lib32stdc++6 lib32z1 lib32z1-dev libcurl4-openssl-dev \
+            libtool m4 ninja-build openjdk-21-jdk-headless patch pkg-config unzip \
+            xz-utils zip zlib1g-dev
+          echo "JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64" >> "$GITHUB_ENV"
+          echo "/usr/lib/jvm/java-21-openjdk-amd64/bin" >> "$GITHUB_PATH"
+
+      - name: 安装 Android SDK 37 与 NDK r28c
+        run: |
+          mkdir -p "$SDK_DIR" "$TARBALLS_DIR" "$DEPENDS_PREFIX"
+          ZIP="/tmp/cmdline-tools.zip"
+          curl -4 -fL "https://dl.google.com/android/repository/commandlinetools-linux-15859902_latest.zip" -o "$ZIP" \
+            || curl -4 -fL "https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip" -o "$ZIP"
+          mkdir -p "$SDK_DIR/cmdline-tools"
+          unzip -q "$ZIP" -d "$SDK_DIR/cmdline-tools"
+          mv "$SDK_DIR/cmdline-tools/cmdline-tools" "$SDK_DIR/cmdline-tools/latest"
+          rm -f "$ZIP"
+
+          SDKM="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --sdk_root="$SDK_DIR" --licenses >/dev/null 2>&1 || true
+          yes | "$SDKM" --sdk_root="$SDK_DIR" --install \
+            "platform-tools" \
+            "platforms;android-37.0" \
+            "build-tools;37.0.0" \
+            "ndk;28.2.13676358"
+
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "$SDK_DIR/build-tools/37.0.0" >> "$GITHUB_PATH"
+          echo "$SDK_DIR/platform-tools" >> "$GITHUB_PATH"
+
+      - name: 配置 APK 签名密钥
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p "$HOME/.android"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$HOME/.android/release.keystore"
+            echo "KODI_ANDROID_STORE_FILE=$HOME/.android/release.keystore" >> "$GITHUB_ENV"
+            echo "KODI_ANDROID_STORE_PASSWORD=$STORE_PASS" >> "$GITHUB_ENV"
+            echo "KODI_ANDROID_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "KODI_ANDROID_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+          else
+            keytool -genkey -keystore "$HOME/.android/debug.keystore" -v \
+              -alias androiddebugkey -dname "CN=Android Debug,O=Android,C=US" \
+              -keypass android -storepass android -keyalg RSA -keysize 2048 -validity 10000
+          fi
+
+      - name: 缓存 Kodi 依赖源码包 (tarballs)
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.TARBALLS_DIR }}
+          key: kodi-tarballs-${{ hashFiles('tools/depends/target/**/Makefile', 'tools/depends/native/**/Makefile') }}
+          restore-keys: |
+            kodi-tarballs-
+
+      - name: 缓存交叉编译产物 (depends)
+        id: cache-depends
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.DEPENDS_PREFIX }}
+          key: kodi-depends-${{ matrix.abi }}-${{ hashFiles('tools/depends/configure.ac', 'tools/depends/target/**/Makefile', 'tools/depends/native/**/Makefile') }}
+
+      - name: 缓存 ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: kodi-ccache-${{ matrix.abi }}-${{ github.sha }}
+          restore-keys: |
+            kodi-ccache-${{ matrix.abi }}-
+
+      - name: 配置并编译 Kodi 依赖库 (tools/depends)
+        run: |
+          cd tools/depends
+          ./bootstrap
+          ./configure \
+            --with-tarballs="$TARBALLS_DIR" \
+            --host="${{ matrix.host }}" \
+            --with-sdk-path="$SDK_DIR" \
+            --prefix="$DEPENDS_PREFIX" \
+            --enable-debug=no
+          if [ "${{ steps.cache-depends.outputs.cache-hit }}" != "true" ]; then
+            make -j"$(nproc)"
+          fi
+
+      - name: 动态集成 Arctic Horizon 2 皮肤及全部依赖
+        if: env.INCLUDE_AH2 == 'true'
+        run: |
+          python3 - "$GITHUB_WORKSPACE" "$SET_AH2_DEFAULT" <<'PY'
+          import gzip, os, shutil, subprocess, sys, xml.etree.ElementTree as ET, zipfile
+
+          src_dir = sys.argv[1]
+          set_default = (sys.argv[2].lower() == "true")
+          addons_dir = os.path.join(src_dir, "addons")
+          cache_dir = "/tmp/ah2-addons"
+          os.makedirs(cache_dir, exist_ok=True)
+
+          def download_file(url, dest):
+              tmp = dest + ".part"
+              subprocess.run(
+                  ["curl", "-4", "-fLsS", "--connect-timeout", "20", "--max-time", "180",
+                   "--retry", "5", "--retry-delay", "2", "-A", "Kodi/22.0", "-o", tmp, url],
+                  check=True,
+              )
+              os.replace(tmp, dest)
+
+          def extract_addon_zip(zpath, dest_dir):
+              if os.path.exists(dest_dir):
+                  shutil.rmtree(dest_dir)
+              os.makedirs(dest_dir, exist_ok=True)
+              with zipfile.ZipFile(zpath) as zf:
+                  xmls = [n for n in zf.namelist() if n == "addon.xml" or n.endswith("/addon.xml")]
+                  if not xmls:
+                      raise RuntimeError(f"No addon.xml found in {zpath}")
+                  xmls.sort(key=lambda s: s.count("/"))
+                  prefix = xmls[0][:-len("addon.xml")]
+                  for member in zf.infolist():
+                      if not member.filename.startswith(prefix):
+                          continue
+                      rel = member.filename[len(prefix):]
+                      if not rel or rel.startswith(".git") or rel.startswith(".github") or rel.startswith("__MACOSX"):
+                          continue
+                      target = os.path.join(dest_dir, rel)
+                      if member.is_dir():
+                          os.makedirs(target, exist_ok=True)
+                      else:
+                          os.makedirs(os.path.dirname(target), exist_ok=True)
+                          with zf.open(member) as sf, open(target, "wb") as df:
+                              shutil.copyfileobj(sf, df)
+              assert os.path.isfile(os.path.join(dest_dir, "addon.xml"))
+
+          skin_zip = os.path.join(cache_dir, "skin.arctic.horizon.2-omega.zip")
+          download_file("https://github.com/jurialmunkey/skin.arctic.horizon.2/archive/refs/heads/omega.zip", skin_zip)
+          skin_dest = os.path.join(addons_dir, "skin.arctic.horizon.2")
+          extract_addon_zip(skin_zip, skin_dest)
+          skin_xml = ET.parse(os.path.join(skin_dest, "addon.xml")).getroot()
+
+          repo_defs = [
+              ("jurialmunkey",
+               "https://raw.githubusercontent.com/jurialmunkey/repository.jurialmunkey/master/repo/zips/addons.xml",
+               "https://raw.githubusercontent.com/jurialmunkey/repository.jurialmunkey/master/repo/zips/{id}/{id}-{ver}.zip"),
+              ("kodi-omega",
+               "https://mirrors.kodi.tv/addons/omega/addons.xml.gz",
+               "https://mirrors.kodi.tv/addons/omega/{id}/{id}-{ver}.zip"),
+          ]
+
+          catalog = {}
+          for name, idx_url, zip_tmpl in repo_defs:
+              idx_file = os.path.join(cache_dir, f"index-{name}" + (".xml.gz" if idx_url.endswith(".gz") else ".xml"))
+              download_file(idx_url, idx_file)
+              with open(idx_file, "rb") as f:
+                  raw = f.read()
+              if idx_file.endswith(".gz"):
+                  raw = gzip.decompress(raw)
+              root = ET.fromstring(raw)
+              for a in root.findall("addon"):
+                  aid = a.attrib["id"]
+                  if aid not in catalog:
+                      subdeps = [(i.attrib["addon"], i.attrib.get("optional", "false")) for i in a.findall("./requires/import")]
+                      catalog[aid] = (name, a.attrib["version"], zip_tmpl, subdeps)
+
+          builtin = {
+              "xbmc.gui", "xbmc.python", "xbmc.addon", "xbmc.core", "xbmc.json", "xbmc.metadata",
+              "kodi.resource", "script.module.pil", "script.module.pycryptodome",
+          }
+
+          queue = [i.attrib["addon"] for i in skin_xml.findall("./requires/import") if i.attrib.get("optional", "false") != "true"]
+          queue.append("repository.jurialmunkey")
+          resolved = {}
+          while queue:
+              aid = queue.pop(0)
+              if aid in builtin or aid in resolved:
+                  continue
+              if aid not in catalog:
+                  raise RuntimeError(f"Missing dependency: {aid}")
+              rname, ver, ztmpl, subdeps = catalog[aid]
+              resolved[aid] = (rname, ver, ztmpl.format(id=aid, ver=ver))
+              for sid, sopt in subdeps:
+                  if sopt != "true" and sid not in builtin and sid not in resolved:
+                      queue.append(sid)
+
+          for aid in sorted(resolved):
+              rname, ver, url = resolved[aid]
+              zpath = os.path.join(cache_dir, f"{aid}-{ver}.zip")
+              print(f"Downloading {aid} {ver} ({rname})", flush=True)
+              download_file(url, zpath)
+              extract_addon_zip(zpath, os.path.join(addons_dir, aid))
+
+          # 更新 CMakeLists.txt
+          cm_path = os.path.join(src_dir, "CMakeLists.txt")
+          with open(cm_path, "r", encoding="utf-8") as f:
+              cm = f.read()
+          skin_line = 'list(APPEND SKINS "${CMAKE_SOURCE_DIR}/addons/skin.arctic.horizon.2\\;${CMAKE_SOURCE_DIR}")'
+          anchor = 'list(APPEND SKINS "${CMAKE_SOURCE_DIR}/addons/skin.estuary\\;${CMAKE_SOURCE_DIR}")'
+          if skin_line not in cm:
+              cm = cm.replace(anchor, anchor + "\n" + skin_line, 1)
+              with open(cm_path, "w", encoding="utf-8") as f:
+                  f.write(cm)
+
+          # 更新 cmake/installdata/common/addons.txt
+          addons_txt = os.path.join(src_dir, "cmake/installdata/common/addons.txt")
+          with open(addons_txt, "r", encoding="utf-8") as f:
+              lines = [l.rstrip("\n") for l in f]
+          existing = set(lines)
+          for aid in sorted(resolved):
+              entry = f"addons/{aid}/*"
+              if entry not in existing:
+                  lines.append(entry)
+                  existing.add(entry)
+          with open(addons_txt, "w", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+
+          # 更新 system/addon-manifest.xml
+          manifest_path = os.path.join(src_dir, "system/addon-manifest.xml")
+          with open(manifest_path, "r", encoding="utf-8") as f:
+              manifest = f.read()
+          block = ""
+          for aid in ["skin.arctic.horizon.2"] + sorted(resolved):
+              if f">{aid}</addon>" not in manifest:
+                  block += f"  <addon>{aid}</addon>\n"
+          if block:
+              manifest = manifest.replace("</addons>", block + "</addons>", 1)
+              with open(manifest_path, "w", encoding="utf-8") as f:
+                  f.write(manifest)
+
+          # 按需设为默认启动皮肤
+          if set_default:
+              settings_path = os.path.join(src_dir, "system/settings/settings.xml")
+              with open(settings_path, "r", encoding="utf-8") as f:
+                  settings = f.read()
+              old_def = '<setting id="lookandfeel.skin" type="addon" label="166" help="36103">\n          <level>0</level>\n          <default>skin.estuary</default>'
+              new_def = '<setting id="lookandfeel.skin" type="addon" label="166" help="36103">\n          <level>0</level>\n          <default>skin.arctic.horizon.2</default>'
+              assert old_def in settings, "Failed to locate lookandfeel.skin default"
+              settings = settings.replace(old_def, new_def, 1)
+              with open(settings_path, "w", encoding="utf-8") as f:
+                  f.write(settings)
+
+          print(f"Bundled skin.arctic.horizon.2 + {len(resolved)} addons (default={set_default}).")
+          PY
+
+      - name: 编译 Kodi 并打包 APK
+        run: |
+          # 避免缓存的 depends 中残留上次 CMake 安装的 crossguid，导致 FindCrossGUID 遗漏 GUID_ANDROID
+          rm -rf "$DEPENDS_PREFIX"/*/lib/cmake/crossguid \
+                 "$DEPENDS_PREFIX"/*/lib/pkgconfig/crossguid*.pc \
+                 "$DEPENDS_PREFIX"/*/include/crossguid \
+                 "$DEPENDS_PREFIX"/*/lib/libcrossguid*
+          mkdir -p "$BUILD_DIR"
+          make -C tools/depends/target/cmakebuildsys BUILD_DIR="$BUILD_DIR"
+          cd "$BUILD_DIR"
+          make -j"$(nproc)"
+          GRADLE_OPTS="-Djava.net.preferIPv4Stack=true" make apk
+
+      - name: 校验并重命名 APK
+        id: verify-apk
+        run: |
+          SRC_APK="$(find "$GITHUB_WORKSPACE" -maxdepth 1 -name 'kodiapp-*.apk' -type f | head -n 1)"
+          test -f "$SRC_APK"
+          apksigner verify --verbose "$SRC_APK"
+
+          SUFFIX=""
+          if [ "$INCLUDE_AH2" = "true" ]; then
+            SUFFIX="-ah2"
+          fi
+          OUT_NAME="kodiapp-${{ matrix.abi }}-release${SUFFIX}.apk"
+          OUT_PATH="$GITHUB_WORKSPACE/dist/$OUT_NAME"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp -f "$SRC_APK" "$OUT_PATH"
+          ls -lh "$OUT_PATH"
+          echo "apk_path=$OUT_PATH" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$OUT_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: 上传 APK 构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.verify-apk.outputs.apk_name }}
+          path: ${{ steps.verify-apk.outputs.apk_path }}
+          retention-days: 30
+
+  publish-release:
+    needs: build-apk
+    if: github.event_name == 'push' || inputs.create_release == true
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 下载全部 APK 产物
+        uses: actions/download-artifact@v4
+        with:
+          path: ./release-assets
+          merge-multiple: true
+
+      - name: 创建或更新 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="build-$(date +%Y%m%d)-${GITHUB_SHA::7}"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" ./release-assets/*.apk --clobber
+          else
+            gh release create "$TAG" ./release-assets/*.apk \
+              --title "Kodi Android ($TAG)" \
+              --notes "自动构建的 Kodi Android Release APK（含 HTTP 307 重定向支持）。"
+          fi

@@ -291,10 +291,15 @@ jobs:
               ("jurialmunkey",
                "https://raw.githubusercontent.com/jurialmunkey/repository.jurialmunkey/master/repo/zips/addons.xml",
                "https://raw.githubusercontent.com/jurialmunkey/repository.jurialmunkey/master/repo/zips/{id}/{id}-{ver}.zip"),
+              ("kodi-piers",
+               "https://mirrors.kodi.tv/addons/piers/addons.xml.gz",
+               "https://mirrors.kodi.tv/addons/piers/{id}/{id}-{ver}.zip"),
               ("kodi-omega",
                "https://mirrors.kodi.tv/addons/omega/addons.xml.gz",
                "https://mirrors.kodi.tv/addons/omega/{id}/{id}-{ver}.zip"),
           ]
+          # Arctic Horizon 2 依赖 Skin Shortcuts v2（2.x），仅该插件锁定 Omega 仓库，其余优先 Piers 以适配 Python 3.15
+          pin_omega_only = {"script.skinshortcuts"}
 
           catalog = {}
           if queue:
@@ -308,6 +313,8 @@ jobs:
                   root = ET.fromstring(raw)
                   for a in root.findall("addon"):
                       aid = a.attrib["id"]
+                      if name == "kodi-piers" and aid in pin_omega_only:
+                          continue
                       if aid not in catalog:
                           subdeps = [(i.attrib["addon"], i.attrib.get("optional", "false")) for i in a.findall("./requires/import")]
                           catalog[aid] = (name, a.attrib["version"], zip_tmpl, subdeps)

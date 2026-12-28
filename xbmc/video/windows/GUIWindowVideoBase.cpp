@@ -498,9 +498,8 @@ CGUIWindowVideoBase::ShowInfoResult CGUIWindowVideoBase::ShowInfo(
     movieDetails = *item->GetVideoInfoTag();
   }
 
-  // @todo add support to refresh movie version information
-  pDlgInfo->EnableItemRefresh((info != nullptr && info->Content() != ContentType::NONE &&
-                               !VIDEO::IsVideoAssetFile(*item)) ||
+  // The dialog itself refuses to refresh a movie version
+  pDlgInfo->EnableItemRefresh((info != nullptr && info->Content() != ContentType::NONE) ||
                               item->GetVideoContentType() == VideoDbContentType::MOVIE_SETS);
 
   bool needsRefresh = false;
@@ -1365,7 +1364,7 @@ void CGUIWindowVideoBase::OnDeleteItem(const CFileItemPtr& item)
   if ((CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
            CSettings::SETTING_FILELISTS_ALLOWFILEDELETION) ||
        m_vecItems->IsPath(CUtil::PlaylistsPathOf(KODI::MEDIA::MediaSection::VIDEO))) &&
-      CUtil::SupportsWriteFileOperations(item->GetPath()))
+      CUtil::SupportsDeleteAndRename(item->GetPath()))
   {
     CFileUtils::DeleteItemWithConfirm(item);
   }

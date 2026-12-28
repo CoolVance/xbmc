@@ -870,12 +870,20 @@ void CCurlFile::ParseAndCorrectUrl(CURL &url2)
         entryPort = 990;
     }
 
-    std::string entryString =
-        url2.GetHostName() + ":" + std::to_string(entryPort) + ":" + resolvedHost;
-    tempCache = g_curlInterface.slist_append(m_dnsCacheList, entryString.c_str());
+    const std::string& hostName = url2.GetHostName();
+    if (hostName.find(':') == std::string::npos)
+    {
+      const std::string formattedIp =
+          (resolvedHost.find(':') != std::string::npos && resolvedHost.front() != '[')
+              ? "[" + resolvedHost + "]"
+              : resolvedHost;
+      std::string entryString =
+          hostName + ":" + std::to_string(entryPort) + ":" + formattedIp;
+      tempCache = g_curlInterface.slist_append(m_dnsCacheList, entryString.c_str());
 
-    if (tempCache)
-      m_dnsCacheList = tempCache;
+      if (tempCache)
+        m_dnsCacheList = tempCache;
+    }
   }
 
   // passed to curl as options, Open() replaces m_url with

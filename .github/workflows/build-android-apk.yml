@@ -572,8 +572,19 @@ jobs:
                   '            return self._normalize_address("http://" + address.strip()[8:])\n'
                   '        return None\n'
                   '\n'
-                  '    def _candidate_addresses(self, address):\n'
-                  '        raw_address = address.strip()\n'
+                  '    def _wrap_bare_ipv6(self, raw_address):\n'
+                  '        if "://" in raw_address or raw_address.startswith("["):\n'
+                  '            return raw_address\n'
+                  '        try:\n'
+                  '            import ipaddress\n'
+                  '            if ipaddress.ip_address(raw_address).version == 6:\n'
+                  '                return f"[{raw_address}]"\n'
+                  '        except Exception:\n'
+                  '            pass\n'
+                  '        return raw_address\n'
+                  '\n'
+                  '    def _candidate_addresses(self, address, include_default_ports=False):\n'
+                  '        raw_address = self._wrap_bare_ipv6(address.strip())\n'
                   '        if "://" not in raw_address:\n'
                   '            use_proxy = False\n'
                   '            try:\n'
@@ -583,7 +594,16 @@ jobs:
                   '            except Exception:\n'
                   '                use_proxy = False\n'
                   '            schemes = ("https://", "http://") if use_proxy else ("http://", "https://")\n'
-                  '            return [self._normalize_address(s + raw_address) for s in schemes]\n'
+                  '            cands = [self._normalize_address(s + raw_address) for s in schemes]\n'
+                  '            if include_default_ports:\n'
+                  '                parsed = urllib3.util.parse_url("http://" + raw_address)\n'
+                  '                if parsed.host and parsed.port is None and not parsed.path:\n'
+                  '                    host_fmt = f"[{parsed.host}]" if ":" in parsed.host and not parsed.host.startswith("[") else parsed.host\n'
+                  '                    for extra in (f"http://{host_fmt}:8096", f"https://{host_fmt}:8920"):\n'
+                  '                        norm = self._normalize_address(extra)\n'
+                  '                        if norm not in cands:\n'
+                  '                            cands.append(norm)\n'
+                  '            return cands\n'
                   '        primary = self._normalize_address(raw_address)\n'
                   '        alt = self._alt_scheme_address(primary)\n'
                   '        return [primary, alt] if alt else [primary]\n'
@@ -593,7 +613,7 @@ jobs:
                   '        if not address:\n'
                   '            return False\n'
                   '\n'
-                  '        candidates = self._candidate_addresses(address)\n'
+                  '        candidates = self._candidate_addresses(address, include_default_ports=True)\n'
                   '\n'
                   '        for candidate in candidates:\n'
                   '            try:\n'
@@ -710,6 +730,44 @@ jobs:
               assert old_after_val in jf_cm, "Failed to patch jellyfin connection_manager.py _after_connect_validated"
               jf_cm = jf_cm.replace(old_after_val, new_after_val, 1)
 
+              old_ipv6_ep = (
+                  '    # TODO: Make IPv6 compatible\n'
+                  '    def _convert_endpoint_address_to_manual_address(self, info):\n'
+                  '\n'
+                  '        if info.get("Address") and info.get("EndpointAddress"):\n'
+                  '            address = info["EndpointAddress"].split(":")[0]\n'
+                  '\n'
+                  '            # Determine the port, if any\n'
+                  '            parts = info["Address"].split(":")\n'
+                  '            if len(parts) > 1:\n'
+                  '                port_string = parts[len(parts) - 1]\n'
+                  '\n'
+                  '                try:\n'
+                  '                    address += ":%s" % int(port_string)\n'
+                  '                    return self._normalize_address(address)\n'
+                  '                except ValueError:\n'
+                  '                    pass\n'
+                  '\n'
+                  '        return None'
+              )
+              new_ipv6_ep = (
+                  '    def _convert_endpoint_address_to_manual_address(self, info):\n'
+                  '        if info.get("Address") and info.get("EndpointAddress"):\n'
+                  '            try:\n'
+                  '                ep = urllib3.util.parse_url(self._wrap_bare_ipv6(info["EndpointAddress"].strip()))\n'
+                  '                addr = urllib3.util.parse_url(info["Address"].strip())\n'
+                  '                if ep.host:\n'
+                  '                    host_fmt = f"[{ep.host}]" if ":" in ep.host and not ep.host.startswith("[") else ep.host\n'
+                  '                    port_part = f":{addr.port}" if addr.port else ""\n'
+                  '                    scheme = addr.scheme or "http"\n'
+                  '                    return self._normalize_address(f"{scheme}://{host_fmt}{port_part}")\n'
+                  '            except Exception:\n'
+                  '                pass\n'
+                  '        return None'
+              )
+              assert old_ipv6_ep in jf_cm, "Failed to patch IPv6 endpoint converter in connection_manager.py"
+              jf_cm = jf_cm.replace(old_ipv6_ep, new_ipv6_ep, 1)
+
               with open(jf_cm_path, "w", encoding="utf-8") as f:
                   f.write(jf_cm)
               py_compile.compile(jf_cm_path, doraise=True)
@@ -819,7 +877,7 @@ jobs:
                   f.write(jf_http)
               py_compile.compile(jf_http_path, doraise=True)
 
-              # 5. default.py & actions.py: 播放子进程补齐 auth.server-id / auth.ssl / app.* 初始化
+              # 5. default.py & actions.py: 修复多服务器硬编码取 Servers[0] Bug + 补齐 auth.server-id/ssl + 新增更换主服务器菜单
               for rel_init in (
                   "plugin.video.jellyfin/jellyfin_kodi/entrypoint/default.py",
                   "plugin.video.jellyfin/jellyfin_kodi/objects/actions.py",
@@ -827,18 +885,89 @@ jobs:
                   p_init = os.path.join(addons_dir, rel_init)
                   with open(p_init, "r", encoding="utf-8") as f:
                       txt_init = f.read()
-                  anchor_init = 'api_client.config.data["auth.server-name"] = server_data.get("Name")'
-                  extra_init = (
-                      'api_client.config.data["auth.server-name"] = server_data.get("Name")\n'
-                      '                    api_client.config.data["auth.server-id"] = server_data.get("Id")\n'
-                      '                    api_client.config.data["auth.ssl"] = settings("sslverify.bool")'
-                      if "actions.py" in rel_init
-                      else 'api_client.config.data["auth.server-name"] = server_data.get("Name")\n'
-                      '            api_client.config.data["auth.server-id"] = server_data.get("Id")\n'
-                      '            api_client.config.data["auth.ssl"] = settings("sslverify.bool")'
-                  )
-                  assert anchor_init in txt_init, f"Failed to locate init block in {rel_init}"
-                  txt_init = txt_init.replace(anchor_init, extra_init, 1)
+                  if "actions.py" in rel_init:
+                      old_srv_init = (
+                          '                    server_data = data["Servers"][0]\n'
+                          '                    api_client.config.data["auth.server"] = server_data.get("address")\n'
+                          '                    api_client.config.data["auth.server-name"] = server_data.get("Name")'
+                      )
+                      new_srv_init = (
+                          '                    server_data = next(\n'
+                          '                        (s for s in data["Servers"] if server_id and s.get("Id") == server_id),\n'
+                          '                        data["Servers"][0],\n'
+                          '                    )\n'
+                          '                    api_client.config.data["auth.server"] = server_data.get("address")\n'
+                          '                    api_client.config.data["auth.server-name"] = server_data.get("Name")\n'
+                          '                    api_client.config.data["auth.server-id"] = server_data.get("Id")\n'
+                          '                    api_client.config.data["auth.ssl"] = settings("sslverify.bool")'
+                      )
+                  else:
+                      old_srv_init = (
+                          '            server_data = data["Servers"][0]\n'
+                          '            api_client.config.data["auth.server"] = server_data.get("address")\n'
+                          '            api_client.config.data["auth.server-name"] = server_data.get("Name")'
+                      )
+                      new_srv_init = (
+                          '            server_data = next(\n'
+                          '                (s for s in data["Servers"] if server and s.get("Id") == server),\n'
+                          '                data["Servers"][0],\n'
+                          '            )\n'
+                          '            api_client.config.data["auth.server"] = server_data.get("address")\n'
+                          '            api_client.config.data["auth.server-name"] = server_data.get("Name")\n'
+                          '            api_client.config.data["auth.server-id"] = server_data.get("Id")\n'
+                          '            api_client.config.data["auth.ssl"] = settings("sslverify.bool")'
+                      )
+                  assert old_srv_init in txt_init, f"Failed to locate init block in {rel_init}"
+                  txt_init = txt_init.replace(old_srv_init, new_srv_init, 1)
+
+                  if "default.py" in rel_init:
+                      old_mode_add = (
+                          '        elif mode == "addserver":\n'
+                          '            event("AddServer")'
+                      )
+                      new_mode_add = (
+                          '        elif mode == "addserver":\n'
+                          '            event("AddServer")\n'
+                          '        elif mode == "changeserver":\n'
+                          '            event("ChangePrimaryServer")'
+                      )
+                      assert old_mode_add in txt_init, "Failed to add changeserver mode in default.py"
+                      txt_init = txt_init.replace(old_mode_add, new_mode_add, 1)
+
+                      old_srv_menu = (
+                          '        if server.get("ManualAddress"):\n'
+                          '            context.append(\n'
+                          '                (\n'
+                          '                    translate(33141),\n'
+                          '                    "RunPlugin(plugin://plugin.video.jellyfin/?mode=removeserver&server=%s)"\n'
+                          '                    % server["Id"],\n'
+                          '                )\n'
+                          '            )\n'
+                          '\n'
+                          '        if "AccessToken" not in server:'
+                      )
+                      new_srv_menu = (
+                          '        context.append(\n'
+                          '            (\n'
+                          '                translate(33141),\n'
+                          '                "RunPlugin(plugin://plugin.video.jellyfin/?mode=removeserver&server=%s)"\n'
+                          '                % server["Id"],\n'
+                          '            )\n'
+                          '        )\n'
+                          '\n'
+                          '        if not server.get("AccessToken"):'
+                      )
+                      assert old_srv_menu in txt_init, "Failed to patch extra server menu in default.py"
+                      txt_init = txt_init.replace(old_srv_menu, new_srv_menu, 1)
+
+                      old_add_entry = '    directory(translate(33134), "plugin://plugin.video.jellyfin/?mode=addserver", False)'
+                      new_add_entry = (
+                          '    directory("更换主服务器地址", "plugin://plugin.video.jellyfin/?mode=changeserver", False)\n'
+                          '    directory(translate(33134), "plugin://plugin.video.jellyfin/?mode=addserver", False)'
+                      )
+                      assert old_add_entry in txt_init, "Failed to add changeserver entry in default.py"
+                      txt_init = txt_init.replace(old_add_entry, new_add_entry, 1)
+
                   with open(p_init, "w", encoding="utf-8") as f:
                       f.write(txt_init)
                   py_compile.compile(p_init, doraise=True)
@@ -1048,6 +1177,272 @@ jobs:
               with open(jf_ws_path, "w", encoding="utf-8") as f:
                   f.write(jf_ws)
               py_compile.compile(jf_ws_path, doraise=True)
+
+              # 8. connect.py: 修复多服务器凭据写回 Bug + 新增「更换主服务器地址」热切能力
+              jf_conn_path = os.path.join(addons_dir, "plugin.video.jellyfin/jellyfin_kodi/connect.py")
+              with open(jf_conn_path, "r", encoding="utf-8") as f:
+                  jf_conn = f.read()
+              old_reg_loop = (
+                  '        for server in servers:\n'
+                  '            if server["Id"] == new_credentials["Servers"][0]["Id"]:\n'
+                  '                server = new_credentials["Servers"][0]\n'
+                  '\n'
+                  '                break\n'
+                  '        else:\n'
+                  '            servers = new_credentials["Servers"]'
+              )
+              new_reg_loop = (
+                  '        for idx, server in enumerate(servers):\n'
+                  '            if server["Id"] == new_credentials["Servers"][0]["Id"]:\n'
+                  '                servers[idx] = new_credentials["Servers"][0]\n'
+                  '                break\n'
+                  '        else:\n'
+                  '            if server_id is None:\n'
+                  '                servers = new_credentials["Servers"]\n'
+                  '            else:\n'
+                  '                servers.append(new_credentials["Servers"][0])'
+              )
+              assert old_reg_loop in jf_conn, "Failed to patch connect.py register loop"
+              jf_conn = jf_conn.replace(old_reg_loop, new_reg_loop, 1)
+
+              old_setup_manual = (
+                  '    def setup_manual_server(self):\n'
+                  '        """Setup manual servers"""\n'
+                  '        client = self.get_client()\n'
+                  '        client.set_credentials(get_credentials())\n'
+                  '        manager = client.auth\n'
+                  '\n'
+                  '        try:\n'
+                  '            self.manual_server(manager)\n'
+                  '        except RuntimeError:\n'
+                  '            return\n'
+                  '\n'
+                  '        credentials = client.get_credentials()\n'
+                  '        save_credentials(credentials)'
+              )
+              new_setup_manual = (
+                  '    def setup_manual_server(self):\n'
+                  '        """Setup manual servers"""\n'
+                  '        client = self.get_client()\n'
+                  '        client.set_credentials(get_credentials())\n'
+                  '        manager = client.auth\n'
+                  '\n'
+                  '        try:\n'
+                  '            self.manual_server(manager)\n'
+                  '        except RuntimeError:\n'
+                  '            return\n'
+                  '\n'
+                  '        credentials = client.get_credentials()\n'
+                  '        save_credentials(credentials)\n'
+                  '\n'
+                  '    def change_primary_server(self):\n'
+                  '        """更换主服务器地址：同服务器换域名直接热切，换新服务器则登录并可选重置本地库。"""\n'
+                  '        from .database import reset_kodi, reset_jellyfin, ADDON_DATA\n'
+                  '        import os, xbmcvfs\n'
+                  '        from .helper import dialog as jf_dialog\n'
+                  '\n'
+                  '        client = self.get_client()\n'
+                  '        client.set_credentials({"Servers": []})\n'
+                  '        manager = client.auth\n'
+                  '        try:\n'
+                  '            new_server = self.manual_server(manager)\n'
+                  '        except RuntimeError:\n'
+                  '            return\n'
+                  '\n'
+                  '        if not new_server or not new_server.get("address"):\n'
+                  '            return\n'
+                  '\n'
+                  '        creds = dict(get_credentials())\n'
+                  '        old_servers = list(creds.get("Servers") or [])\n'
+                  '        new_id = new_server.get("Id")\n'
+                  '        new_addr = new_server.get("address")\n'
+                  '        new_name = new_server.get("Name") or ""\n'
+                  '\n'
+                  '        # 若目标与原主服务器 Id 相同（如 j.00860755.xyz <-> 6.00860755.xyz），直接热切地址并保留登录态与媒体库\n'
+                  '        if old_servers and old_servers[0].get("Id") == new_id:\n'
+                  '            primary = dict(old_servers[0])\n'
+                  '            primary["address"] = new_addr\n'
+                  '            if new_name:\n'
+                  '                primary["Name"] = new_name\n'
+                  '            others = [s for s in old_servers[1:] if s.get("Id") != new_id]\n'
+                  '            save_credentials({"Servers": [primary] + others})\n'
+                  '            settings("server", new_addr)\n'
+                  '            settings("serverName", primary.get("Name", ""))\n'
+                  '            xbmcgui.Dialog().notification("Jellyfin", f"主服务器已切换: {new_addr}", xbmcgui.NOTIFICATION_INFO, 4000)\n'
+                  '            window("jellyfin.restart.bool", True)\n'
+                  '            xbmc.executebuiltin("Container.Refresh")\n'
+                  '            return\n'
+                  '\n'
+                  '        # 切换到全新主服务器：复用已有同 Id 凭据或立即弹出登录框\n'
+                  '        existing = next((dict(s) for s in old_servers if s.get("Id") == new_id), None)\n'
+                  '        if existing and existing.get("AccessToken"):\n'
+                  '            primary = existing\n'
+                  '            primary["address"] = new_addr\n'
+                  '            if new_name:\n'
+                  '                primary["Name"] = new_name\n'
+                  '        else:\n'
+                  '            self.client = client\n'
+                  '            self.connect_manager = manager\n'
+                  '            try:\n'
+                  '                self.login()\n'
+                  '            except Exception:\n'
+                  '                return\n'
+                  '            logged = client.get_credentials().get("Servers") or []\n'
+                  '            if not logged or not logged[0].get("AccessToken"):\n'
+                  '                return\n'
+                  '            primary = dict(logged[0])\n'
+                  '            primary["address"] = new_addr\n'
+                  '\n'
+                  '        others = [s for s in old_servers if s.get("Id") != new_id]\n'
+                  '        save_credentials({"Servers": [primary] + others})\n'
+                  '        settings("server", primary.get("address", ""))\n'
+                  '        settings("serverName", primary.get("Name", ""))\n'
+                  '        if jf_dialog("yesno", "{jellyfin}", f"主服务器已切换为 {primary.get(\'Name\', new_addr)}。是否清空旧本地媒体库并重新同步？"):\n'
+                  '            for fn in (reset_kodi, reset_jellyfin):\n'
+                  '                try:\n'
+                  '                    fn()\n'
+                  '                except Exception as err:\n'
+                  '                    LOG.warning("Partial reset warning: %s", err)\n'
+                  '            if xbmcvfs.exists(os.path.join(ADDON_DATA, "sync.json")):\n'
+                  '                xbmcvfs.delete(os.path.join(ADDON_DATA, "sync.json"))\n'
+                  '            settings("SyncInstallRunDone.bool", False)\n'
+                  '            xbmc.executebuiltin("RestartApp")\n'
+                  '        else:\n'
+                  '            window("jellyfin.restart.bool", True)\n'
+                  '            xbmc.executebuiltin("Container.Refresh")'
+              )
+              assert old_setup_manual in jf_conn, "Failed to patch connect.py change_primary_server"
+              jf_conn = jf_conn.replace(old_setup_manual, new_setup_manual, 1)
+              with open(jf_conn_path, "w", encoding="utf-8") as f:
+                  f.write(jf_conn)
+              py_compile.compile(jf_conn_path, doraise=True)
+
+              # 9. service.py: 注册并分发 ChangePrimaryServer 事件
+              jf_svc_path = os.path.join(addons_dir, "plugin.video.jellyfin/jellyfin_kodi/entrypoint/service.py")
+              with open(jf_svc_path, "r", encoding="utf-8") as f:
+                  jf_svc = f.read()
+              assert '"AddServer",' in jf_svc, "Failed to find AddServer in service.py"
+              jf_svc = jf_svc.replace('"AddServer",', '"AddServer",\n                "ChangePrimaryServer",', 1)
+              old_svc_add = (
+                  '        elif method == "AddServer":\n'
+                  '\n'
+                  '            self.connect.setup_manual_server()\n'
+                  '            xbmc.executebuiltin("Container.Refresh")'
+              )
+              new_svc_add = (
+                  '        elif method == "AddServer":\n'
+                  '\n'
+                  '            self.connect.setup_manual_server()\n'
+                  '            xbmc.executebuiltin("Container.Refresh")\n'
+                  '\n'
+                  '        elif method == "ChangePrimaryServer":\n'
+                  '\n'
+                  '            self.connect.change_primary_server()\n'
+                  '            xbmc.executebuiltin("Container.Refresh")'
+              )
+              assert old_svc_add in jf_svc, "Failed to patch AddServer handler in service.py"
+              jf_svc = jf_svc.replace(old_svc_add, new_svc_add, 1)
+              with open(jf_svc_path, "w", encoding="utf-8") as f:
+                  f.write(jf_svc)
+              py_compile.compile(jf_svc_path, doraise=True)
+
+              # 10. database/__init__.py: 加固 reset() 确保必弹清空艺术图与重置设置，且跳过 sqlite_sequence 并清空 server 设置
+              jf_db_path = os.path.join(addons_dir, "plugin.video.jellyfin/jellyfin_kodi/database/__init__.py")
+              with open(jf_db_path, "r", encoding="utf-8") as f:
+                  jf_db = f.read()
+              old_reset_steps = (
+                  '    reset_kodi()\n'
+                  '    reset_jellyfin()\n'
+                  '    views.delete_playlists()\n'
+                  '    views.delete_nodes()\n'
+                  '\n'
+                  '    if dialog("yesno", "{jellyfin}", translate(33086)):\n'
+                  '        reset_artwork()\n'
+                  '\n'
+                  '    if dialog("yesno", "{jellyfin}", translate(33087)):\n'
+                  '\n'
+                  '        xbmcvfs.delete(os.path.join(ADDON_DATA, "settings.xml"))\n'
+                  '        xbmcvfs.delete(os.path.join(ADDON_DATA, "data.json"))\n'
+                  '        LOG.info("[ reset settings ]")'
+              )
+              new_reset_steps = (
+                  '    for step_fn in (reset_kodi, reset_jellyfin, views.delete_playlists, views.delete_nodes):\n'
+                  '        try:\n'
+                  '            step_fn()\n'
+                  '        except Exception as reset_err:\n'
+                  '            LOG.warning("Reset step %s failed (continuing): %s", getattr(step_fn, "__name__", step_fn), reset_err)\n'
+                  '\n'
+                  '    if dialog("yesno", "{jellyfin}", translate(33086)):\n'
+                  '        try:\n'
+                  '            reset_artwork()\n'
+                  '        except Exception as art_err:\n'
+                  '            LOG.warning("Reset artwork failed (continuing): %s", art_err)\n'
+                  '\n'
+                  '    if dialog("yesno", "{jellyfin}", translate(33087)):\n'
+                  '        xbmcvfs.delete(os.path.join(ADDON_DATA, "settings.xml"))\n'
+                  '        xbmcvfs.delete(os.path.join(ADDON_DATA, "data.json"))\n'
+                  '        settings("server", "")\n'
+                  '        settings("serverName", "")\n'
+                  '        settings("username", "")\n'
+                  '        LOG.info("[ reset settings ]")'
+              )
+              assert old_reset_steps in jf_db, "Failed to patch database/__init__.py reset()"
+              jf_db = jf_db.replace(old_reset_steps, new_reset_steps, 1)
+              old_del_table = (
+                  '            if name not in ["version", "videoversiontype"]:\n'
+                  '                videodb.cursor.execute("DELETE FROM " + name)'
+              )
+              new_del_table = (
+                  '            if name not in ["version", "videoversiontype", "sqlite_sequence", "sqlite_stat1"]:\n'
+                  '                videodb.cursor.execute(\'DELETE FROM "%s"\' % name)'
+              )
+              assert old_del_table in jf_db, "Failed to patch database/__init__.py reset_kodi()"
+              jf_db = jf_db.replace(old_del_table, new_del_table, 1)
+              with open(jf_db_path, "w", encoding="utf-8") as f:
+                  f.write(jf_db)
+              py_compile.compile(jf_db_path, doraise=True)
+
+              # 11. jellyfin/__init__.py: 为 get_client() 补充 @ensure_client()，修复多服务器 KeyError 崩溃
+              jf_init_path = os.path.join(addons_dir, "plugin.video.jellyfin/jellyfin_kodi/jellyfin/__init__.py")
+              with open(jf_init_path, "r", encoding="utf-8") as f:
+                  jf_init = f.read()
+              old_get_client = '    def get_client(self):\n        # type: () -> JellyfinClient\n        return self.client[self.server_id]'
+              new_get_client = '    @ensure_client()\n    def get_client(self):\n        # type: () -> JellyfinClient\n        return self.client[self.server_id]'
+              assert old_get_client in jf_init, "Failed to patch jellyfin/__init__.py get_client"
+              jf_init = jf_init.replace(old_get_client, new_get_client, 1)
+              with open(jf_init_path, "w", encoding="utf-8") as f:
+                  f.write(jf_init)
+              py_compile.compile(jf_init_path, doraise=True)
+
+          # 加固 urllib3 IPv6 探测：在 Android 上若 bind("::1") 偶发受限但支持 AF_INET6 仍允许双栈解析
+          u3_conn_path = os.path.join(addons_dir, "script.module.urllib3/lib/urllib3/util/connection.py")
+          if os.path.isfile(u3_conn_path):
+              with open(u3_conn_path, "r", encoding="utf-8") as f:
+                  u3_conn = f.read()
+              old_u3_ipv6 = (
+                  '        try:\n'
+                  '            sock = socket.socket(socket.AF_INET6)\n'
+                  '            sock.bind((host, 0))\n'
+                  '            has_ipv6 = True\n'
+                  '        except Exception:\n'
+                  '            pass'
+              )
+              new_u3_ipv6 = (
+                  '        try:\n'
+                  '            sock = socket.socket(socket.AF_INET6)\n'
+                  '            try:\n'
+                  '                sock.bind((host, 0))\n'
+                  '            except OSError:\n'
+                  '                pass\n'
+                  '            has_ipv6 = True\n'
+                  '        except Exception:\n'
+                  '            pass'
+              )
+              if old_u3_ipv6 in u3_conn:
+                  u3_conn = u3_conn.replace(old_u3_ipv6, new_u3_ipv6, 1)
+                  with open(u3_conn_path, "w", encoding="utf-8") as f:
+                      f.write(u3_conn)
+                  py_compile.compile(u3_conn_path, doraise=True)
 
           # 清理语法检查生成的 __pycache__ 与 .pyc，避免跨 Python 版本字节码混入 APK
           for root_dir, dirnames, filenames in os.walk(addons_dir):

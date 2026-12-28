@@ -282,7 +282,7 @@ jobs:
               with open(jf_repo_xml_path, "w", encoding="utf-8") as f:
                   f.write(jf_repo_xml)
               extra_addons.add("repository.jellyfin.kodi")
-              queue.extend(["plugin.video.jellyfin", "plugin.video.jellycon"])
+              queue.append("plugin.video.jellyfin")
 
           repo_defs = [
               ("jellyfin-py3",
@@ -441,8 +441,25 @@ jobs:
                   f.write(req_sess)
               py_compile.compile(req_sess_path, doraise=True)
 
-          # 为 Jellyfin 与 JellyCon 插件打 307 动态端口与双协议回退补丁
+          # 为 Jellyfin 插件打 307 持久登录、双协议回退与稳定播放补丁
           if include_jellyfin:
+              # 1. 默认设为 Add-on 附加组件串流模式 (useDirectPaths=0)
+              jf_set_path = os.path.join(addons_dir, "plugin.video.jellyfin/resources/settings.xml")
+              with open(jf_set_path, "r", encoding="utf-8") as f:
+                  jf_set = f.read()
+              import re
+              jf_set, n_dp = re.subn(
+                  r'(<setting id="useDirectPaths"[^>]*>.*?<default>)(.*?)(</default>)',
+                  r'\g<1>0\g<3>',
+                  jf_set,
+                  count=1,
+                  flags=re.S,
+              )
+              assert n_dp == 1, "Failed to set Jellyfin useDirectPaths default to 0"
+              with open(jf_set_path, "w", encoding="utf-8") as f:
+                  f.write(jf_set)
+
+              # 2. api.py: 307 保留原域名 + 10 秒超时 + get_transcode_settings 403 安全兜底
               jf_api_path = os.path.join(addons_dir, "plugin.video.jellyfin/jellyfin_kodi/jellyfin/api.py")
               with open(jf_api_path, "r", encoding="utf-8") as f:
                   jf_api = f.read()
@@ -456,17 +473,58 @@ jobs:
                   '            return server_address\n'
                   '        return response.url.replace("/system/info/public", "")'
               )
-              assert old_check in jf_api, "Failed to patch jellyfin api.py"
+              assert old_check in jf_api, "Failed to patch jellyfin api.py check_redirect"
               jf_api = jf_api.replace(old_check, new_check, 1)
               if "self.default_timeout = 5" in jf_api:
                   jf_api = jf_api.replace("self.default_timeout = 5", "self.default_timeout = 10", 1)
+              old_transcode_set = (
+                  '    def get_transcode_settings(self):\n'
+                  '        return self._get("System/Configuration/encoding")'
+              )
+              new_transcode_set = (
+                  '    def get_transcode_settings(self):\n'
+                  '        try:\n'
+                  '            return self._get("System/Configuration/encoding") or {}\n'
+                  '        except Exception as err:\n'
+                  '            LOG.warning("Failed to fetch transcode settings (non-admin?): %s", err)\n'
+                  '            return {"EnableSubtitleExtraction": False}'
+              )
+              assert old_transcode_set in jf_api, "Failed to patch jellyfin api.py get_transcode_settings"
+              jf_api = jf_api.replace(old_transcode_set, new_transcode_set, 1)
               with open(jf_api_path, "w", encoding="utf-8") as f:
                   f.write(jf_api)
               py_compile.compile(jf_api_path, doraise=True)
 
+              # 3. connection_manager.py: 修复 revoke_token 崩溃 + 双协议回退 + 仅 401 才清空 Token（防掉登录态）
               jf_cm_path = os.path.join(addons_dir, "plugin.video.jellyfin/jellyfin_kodi/jellyfin/connection_manager.py")
               with open(jf_cm_path, "r", encoding="utf-8") as f:
                   jf_cm = f.read()
+
+              old_revoke = (
+                  '    def revoke_token(self):\n'
+                  '\n'
+                  '        LOG.info("revoking token")\n'
+                  '\n'
+                  '        self["server"]["AccessToken"] = None\n'
+                  '        self.credentials.set_credentials(self.credentials.get())\n'
+                  '\n'
+                  '        self.config.data["auth.token"] = None'
+              )
+              new_revoke = (
+                  '    def revoke_token(self):\n'
+                  '\n'
+                  '        LOG.info("revoking token")\n'
+                  '\n'
+                  '        server = self.get_server_info(self.server_id)\n'
+                  '        if isinstance(server, dict):\n'
+                  '            server["AccessToken"] = None\n'
+                  '        self.credentials.set_credentials(self.credentials.get())\n'
+                  '\n'
+                  '        self.config.data["auth.token"] = None'
+              )
+              assert old_revoke in jf_cm, "Failed to patch jellyfin revoke_token"
+              jf_cm = jf_cm.replace(old_revoke, new_revoke, 1)
+
               old_connect = (
                   '    def connect_to_address(self, address, options={}):\n'
                   '\n'
@@ -495,11 +553,19 @@ jobs:
                   '            return {"State": CONNECTION_STATE["Unavailable"]}'
               )
               new_connect = (
-                  '    def connect_to_address(self, address, options={}):\n'
-                  '\n'
+                  '    def _alt_scheme_address(self, address):\n'
                   '        if not address:\n'
-                  '            return False\n'
+                  '            return None\n'
+                  '        parsed = urllib3.util.parse_url(address.strip())\n'
+                  '        if not parsed.host or parsed.port is not None:\n'
+                  '            return None\n'
+                  '        if parsed.scheme == "http":\n'
+                  '            return self._normalize_address("https://" + address.strip()[7:])\n'
+                  '        if parsed.scheme == "https":\n'
+                  '            return self._normalize_address("http://" + address.strip()[8:])\n'
+                  '        return None\n'
                   '\n'
+                  '    def _candidate_addresses(self, address):\n'
                   '        raw_address = address.strip()\n'
                   '        if "://" not in raw_address:\n'
                   '            use_proxy = False\n'
@@ -510,9 +576,17 @@ jobs:
                   '            except Exception:\n'
                   '                use_proxy = False\n'
                   '            schemes = ("https://", "http://") if use_proxy else ("http://", "https://")\n'
-                  '            candidates = [self._normalize_address(s + raw_address) for s in schemes]\n'
-                  '        else:\n'
-                  '            candidates = [self._normalize_address(raw_address)]\n'
+                  '            return [self._normalize_address(s + raw_address) for s in schemes]\n'
+                  '        primary = self._normalize_address(raw_address)\n'
+                  '        alt = self._alt_scheme_address(primary)\n'
+                  '        return [primary, alt] if alt else [primary]\n'
+                  '\n'
+                  '    def connect_to_address(self, address, options={}):\n'
+                  '\n'
+                  '        if not address:\n'
+                  '            return False\n'
+                  '\n'
+                  '        candidates = self._candidate_addresses(address)\n'
                   '\n'
                   '        for candidate in candidates:\n'
                   '            try:\n'
@@ -538,11 +612,320 @@ jobs:
                   '\n'
                   '        return {"State": CONNECTION_STATE["Unavailable"]}'
               )
-              assert old_connect in jf_cm, "Failed to patch jellyfin connection_manager.py"
+              assert old_connect in jf_cm, "Failed to patch jellyfin connection_manager.py connect_to_address"
               jf_cm = jf_cm.replace(old_connect, new_connect, 1)
+
+              old_connect_srv = (
+                  '        try:\n'
+                  '            result = self.API.get_public_info(server.get("address"))\n'
+                  '\n'
+                  '            if not result:\n'
+                  '                LOG.error("Failed to connect to server: %s" % server.get("address"))\n'
+                  '                return {"State": CONNECTION_STATE["Unavailable"]}'
+              )
+              new_connect_srv = (
+                  '        try:\n'
+                  '            result = {}\n'
+                  '            addr = server.get("address")\n'
+                  '            for candidate in (self._candidate_addresses(addr) if addr else [addr]):\n'
+                  '                try:\n'
+                  '                    result = self.API.get_public_info(candidate)\n'
+                  '                except Exception as probe_err:\n'
+                  '                    LOG.warning("connectToServer probe %s failed: %s", candidate, probe_err)\n'
+                  '                    result = {}\n'
+                  '                if result:\n'
+                  '                    server["address"] = candidate\n'
+                  '                    break\n'
+                  '\n'
+                  '            if not result:\n'
+                  '                LOG.error("Failed to connect to server: %s" % server.get("address"))\n'
+                  '                return {"State": CONNECTION_STATE["Unavailable"]}'
+              )
+              assert old_connect_srv in jf_cm, "Failed to patch jellyfin connection_manager.py connect_to_server"
+              jf_cm = jf_cm.replace(old_connect_srv, new_connect_srv, 1)
+
+              old_after_val = (
+                  '        elif verify_authentication and server.get("AccessToken"):\n'
+                  '            system_info = self.API.validate_authentication_token(server)\n'
+                  '            if "Status_Code" not in system_info:\n'
+                  '\n'
+                  '                self._update_server_info(server, system_info)\n'
+                  '                self.config.data["auth.user_id"] = server["UserId"]\n'
+                  '                self.config.data["auth.token"] = server["AccessToken"]\n'
+                  '                system_info["Status_Code"] = 200\n'
+                  '\n'
+                  '                return self._after_connect_validated(\n'
+                  '                    server, credentials, system_info, False, options\n'
+                  '                )\n'
+                  '\n'
+                  '            server["UserId"] = None\n'
+                  '            server["AccessToken"] = None\n'
+                  '            system_info["State"] = CONNECTION_STATE["Unavailable"]\n'
+                  '            return system_info'
+              )
+              new_after_val = (
+                  '        elif verify_authentication and server.get("AccessToken"):\n'
+                  '            try:\n'
+                  '                system_info = self.API.validate_authentication_token(server)\n'
+                  '            except Exception as val_err:\n'
+                  '                LOG.warning("Token validation network error (preserving token): %s", val_err)\n'
+                  '                system_info = {"Status_Code": 0}\n'
+                  '            if "Status_Code" in system_info and system_info.get("Status_Code") != 401:\n'
+                  '                alt_addr = self._alt_scheme_address(server.get("address"))\n'
+                  '                if alt_addr:\n'
+                  '                    alt_server = dict(server)\n'
+                  '                    alt_server["address"] = alt_addr\n'
+                  '                    try:\n'
+                  '                        alt_info = self.API.validate_authentication_token(alt_server)\n'
+                  '                        if "Status_Code" not in alt_info:\n'
+                  '                            server["address"] = alt_addr\n'
+                  '                            system_info = alt_info\n'
+                  '                    except Exception:\n'
+                  '                        pass\n'
+                  '            if "Status_Code" not in system_info:\n'
+                  '\n'
+                  '                self._update_server_info(server, system_info)\n'
+                  '                self.config.data["auth.user_id"] = server["UserId"]\n'
+                  '                self.config.data["auth.token"] = server["AccessToken"]\n'
+                  '                system_info["Status_Code"] = 200\n'
+                  '\n'
+                  '                return self._after_connect_validated(\n'
+                  '                    server, credentials, system_info, False, options\n'
+                  '                )\n'
+                  '\n'
+                  '            # 仅在明确 401 鉴权失效时才清空凭据；网络超时/502 等瞬时异常保留登录态\n'
+                  '            if system_info.get("Status_Code") == 401:\n'
+                  '                server["UserId"] = None\n'
+                  '                server["AccessToken"] = None\n'
+                  '            system_info["State"] = CONNECTION_STATE["Unavailable"]\n'
+                  '            return system_info'
+              )
+              assert old_after_val in jf_cm, "Failed to patch jellyfin connection_manager.py _after_connect_validated"
+              jf_cm = jf_cm.replace(old_after_val, new_after_val, 1)
+
               with open(jf_cm_path, "w", encoding="utf-8") as f:
                   f.write(jf_cm)
               py_compile.compile(jf_cm_path, doraise=True)
+
+              # 4. http.py: 修复重试时 POST 退化为 GET + auth.server-id KeyError + 502/超时协议切换
+              jf_http_path = os.path.join(addons_dir, "plugin.video.jellyfin/jellyfin_kodi/jellyfin/http.py")
+              with open(jf_http_path, "r", encoding="utf-8") as f:
+                  jf_http = f.read()
+              old_http_loop = (
+                  '        retry = data.pop("retry", 5)\n'
+                  '\n'
+                  '        while True:\n'
+                  '\n'
+                  '            try:\n'
+                  '                r = self._requests(\n'
+                  '                    session or self.session or requests, data.pop("type", "GET"), **data\n'
+                  '                )'
+              )
+              new_http_loop = (
+                  '        retry = data.pop("retry", 5)\n'
+                  '        action = data.pop("type", "GET")\n'
+                  '        scheme_switched = False\n'
+                  '\n'
+                  '        def _try_switch_scheme():\n'
+                  '            nonlocal scheme_switched\n'
+                  '            if scheme_switched:\n'
+                  '                return False\n'
+                  '            url = data.get("url", "")\n'
+                  '            from urllib.parse import urlsplit\n'
+                  '            parts = urlsplit(url)\n'
+                  '            if parts.port is not None or parts.scheme not in ("http", "https"):\n'
+                  '                return False\n'
+                  '            new_scheme = "https" if parts.scheme == "http" else "http"\n'
+                  '            data["url"] = new_scheme + "://" + url[len(parts.scheme) + 3:]\n'
+                  '            srv = self.config.data.get("auth.server", "")\n'
+                  '            if srv.startswith(parts.scheme + "://"):\n'
+                  '                self.config.data["auth.server"] = new_scheme + "://" + srv[len(parts.scheme) + 3:]\n'
+                  '            scheme_switched = True\n'
+                  '            LOG.info("Switching scheme for retry: %s", data["url"])\n'
+                  '            return True\n'
+                  '\n'
+                  '        while True:\n'
+                  '\n'
+                  '            try:\n'
+                  '                r = self._requests(\n'
+                  '                    session or self.session or requests, action, **data\n'
+                  '                )'
+              )
+              assert old_http_loop in jf_http, "Failed to patch jellyfin http.py retry action"
+              jf_http = jf_http.replace(old_http_loop, new_http_loop, 1)
+              jf_http = jf_http.replace(
+                  'self.config.data["auth.server-id"]',
+                  'self.config.data.get("auth.server-id")',
+              )
+              jf_http = jf_http.replace(
+                  '            except requests.exceptions.ConnectionError as error:\n'
+                  '                if retry:\n'
+                  '\n'
+                  '                    retry -= 1\n'
+                  '                    time.sleep(1)\n'
+                  '\n'
+                  '                    continue',
+                  '            except requests.exceptions.ConnectionError as error:\n'
+                  '                if retry:\n'
+                  '                    _try_switch_scheme()\n'
+                  '                    retry -= 1\n'
+                  '                    time.sleep(1)\n'
+                  '\n'
+                  '                    continue',
+                  1,
+              )
+              jf_http = jf_http.replace(
+                  '            except requests.exceptions.ReadTimeout as error:\n'
+                  '                if retry:\n'
+                  '\n'
+                  '                    retry -= 1\n'
+                  '                    time.sleep(1)\n'
+                  '\n'
+                  '                    continue',
+                  '            except requests.exceptions.ReadTimeout as error:\n'
+                  '                if retry:\n'
+                  '                    _try_switch_scheme()\n'
+                  '                    retry -= 1\n'
+                  '                    time.sleep(1)\n'
+                  '\n'
+                  '                    continue',
+                  1,
+              )
+              jf_http = jf_http.replace(
+                  '                elif r.status_code == 502:\n'
+                  '                    if retry:\n'
+                  '\n'
+                  '                        retry -= 1\n'
+                  '                        time.sleep(1)\n'
+                  '\n'
+                  '                        continue',
+                  '                elif r.status_code == 502:\n'
+                  '                    if retry:\n'
+                  '                        _try_switch_scheme()\n'
+                  '                        retry -= 1\n'
+                  '                        time.sleep(1)\n'
+                  '\n'
+                  '                        continue',
+                  1,
+              )
+              with open(jf_http_path, "w", encoding="utf-8") as f:
+                  f.write(jf_http)
+              py_compile.compile(jf_http_path, doraise=True)
+
+              # 5. default.py & actions.py: 播放子进程补齐 auth.server-id / auth.ssl / app.* 初始化
+              for rel_init in (
+                  "plugin.video.jellyfin/jellyfin_kodi/entrypoint/default.py",
+                  "plugin.video.jellyfin/jellyfin_kodi/objects/actions.py",
+              ):
+                  p_init = os.path.join(addons_dir, rel_init)
+                  with open(p_init, "r", encoding="utf-8") as f:
+                      txt_init = f.read()
+                  anchor_init = 'api_client.config.data["auth.server-name"] = server_data.get("Name")'
+                  extra_init = (
+                      'api_client.config.data["auth.server-name"] = server_data.get("Name")\n'
+                      '                    api_client.config.data["auth.server-id"] = server_data.get("Id")\n'
+                      '                    api_client.config.data["auth.ssl"] = settings("sslverify.bool")'
+                      if "actions.py" in rel_init
+                      else 'api_client.config.data["auth.server-name"] = server_data.get("Name")\n'
+                      '            api_client.config.data["auth.server-id"] = server_data.get("Id")\n'
+                      '            api_client.config.data["auth.ssl"] = settings("sslverify.bool")'
+                  )
+                  assert anchor_init in txt_init, f"Failed to locate init block in {rel_init}"
+                  txt_init = txt_init.replace(anchor_init, extra_init, 1)
+                  with open(p_init, "w", encoding="utf-8") as f:
+                      f.write(txt_init)
+                  py_compile.compile(p_init, doraise=True)
+
+              # 6. playutils.py: 每次点击播放实时解析 307 动态随机端口 + set_external_subs 403 安全兜底
+              jf_pu_path = os.path.join(addons_dir, "plugin.video.jellyfin/jellyfin_kodi/helper/playutils.py")
+              with open(jf_pu_path, "r", encoding="utf-8") as f:
+                  jf_pu = f.read()
+              old_pu_end = '        self.item["PlaybackInfo"].update(self.info)'
+              new_pu_end = (
+                  '        if self.info.get("Path", "").startswith(("http://", "https://")):\n'
+                  '            self.info["Path"] = self._resolve_307_playback_url(self.info["Path"])\n'
+                  '        self.item["PlaybackInfo"].update(self.info)'
+              )
+              assert old_pu_end in jf_pu, "Failed to patch playutils.py get()"
+              jf_pu = jf_pu.replace(old_pu_end, new_pu_end, 1)
+
+              old_pu_du = '    def direct_url(self, source):'
+              helper_307_play = (
+                  '    def _resolve_307_playback_url(self, url):\n'
+                  '        """播放前实时解析 307 动态随机端口（绝不写入持久化配置）。"""\n'
+                  '        try:\n'
+                  '            from urllib.parse import urljoin, urlsplit\n'
+                  '            verify_ssl = settings("sslverify.bool")\n'
+                  '            parts = urlsplit(url)\n'
+                  '            candidates = [url]\n'
+                  '            if parts.port is None and parts.scheme in ("http", "https"):\n'
+                  '                alt_scheme = "https" if parts.scheme == "http" else "http"\n'
+                  '                candidates.append(alt_scheme + "://" + url[len(parts.scheme) + 3:])\n'
+                  '            for cand in candidates:\n'
+                  '                cur = cand\n'
+                  '                resolved = False\n'
+                  '                try:\n'
+                  '                    for _ in range(5):\n'
+                  '                        resp = requests.head(cur, allow_redirects=False, timeout=10, verify=verify_ssl)\n'
+                  '                        if resp.status_code == 307 and "Location" in resp.headers:\n'
+                  '                            cur = urljoin(cur, resp.headers["Location"])\n'
+                  '                            resolved = True\n'
+                  '                        elif resp.status_code < 500:\n'
+                  '                            break\n'
+                  '                        else:\n'
+                  '                            resolved = False\n'
+                  '                            break\n'
+                  '                except Exception:\n'
+                  '                    continue\n'
+                  '                if resolved:\n'
+                  '                    LOG.info("Resolved 307 playback URL: %s", cur.split("?")[0])\n'
+                  '                    return cur\n'
+                  '        except Exception as err:\n'
+                  '            LOG.warning("Failed to pre-resolve 307 playback URL: %s", err)\n'
+                  '        return url\n'
+                  '\n'
+                  '    def direct_url(self, source):'
+              )
+              assert old_pu_du in jf_pu, "Failed to inject _resolve_307_playback_url in playutils.py"
+              jf_pu = jf_pu.replace(old_pu_du, helper_307_play, 1)
+
+              old_subs_block = (
+                  '        server_settings = self.api_client.get_transcode_settings()\n'
+                  '\n'
+                  '        for stream in source["MediaStreams"]:\n'
+                  '            if (\n'
+                  '                stream["SupportsExternalStream"]\n'
+                  '                and stream["Type"] == "Subtitle"\n'
+                  '                and stream["DeliveryMethod"] == "External"\n'
+                  '            ):\n'
+                  '                if (\n'
+                  '                    not stream["IsExternal"]\n'
+                  '                    and not server_settings["EnableSubtitleExtraction"]\n'
+                  '                ):'
+              )
+              new_subs_block = (
+                  '        try:\n'
+                  '            server_settings = self.api_client.get_transcode_settings() or {}\n'
+                  '        except Exception as err:\n'
+                  '            LOG.warning("Skipping subtitle extraction check: %s", err)\n'
+                  '            server_settings = {}\n'
+                  '\n'
+                  '        for stream in source["MediaStreams"]:\n'
+                  '            if (\n'
+                  '                stream["SupportsExternalStream"]\n'
+                  '                and stream["Type"] == "Subtitle"\n'
+                  '                and stream["DeliveryMethod"] == "External"\n'
+                  '            ):\n'
+                  '                if (\n'
+                  '                    not stream["IsExternal"]\n'
+                  '                    and not server_settings.get("EnableSubtitleExtraction", False)\n'
+                  '                ):'
+              )
+              assert old_subs_block in jf_pu, "Failed to patch playutils.py set_external_subs"
+              jf_pu = jf_pu.replace(old_subs_block, new_subs_block, 1)
+              with open(jf_pu_path, "w", encoding="utf-8") as f:
+                  f.write(jf_pu)
+              py_compile.compile(jf_pu_path, doraise=True)
 
               jf_ws_path = os.path.join(addons_dir, "plugin.video.jellyfin/jellyfin_kodi/jellyfin/ws_client.py")
               with open(jf_ws_path, "r", encoding="utf-8") as f:
@@ -659,92 +1042,15 @@ jobs:
                   f.write(jf_ws)
               py_compile.compile(jf_ws_path, doraise=True)
 
-              jc_ws_path = os.path.join(addons_dir, "plugin.video.jellycon/resources/lib/websocket_client.py")
-              with open(jc_ws_path, "r", encoding="utf-8") as f:
-                  jc_ws = f.read()
-              old_jc_ws = (
-                  "        server = settings.getSetting('server_address')\n"
-                  '        if "https://" in server:\n'
-                  "            server = server.replace('https://', 'wss://')\n"
-                  "        else:\n"
-                  "            server = server.replace('http://', 'ws://')\n"
-                  "\n"
-                  '        websocket_url = "{}/socket".format(server)\n'
-                  '        log.debug("websocket url: {0}".format(websocket_url))\n'
-                  "\n"
-                  "        headers = self.api.headers\n"
-                  "        self._client = websocket.WebSocketApp(\n"
-                  "            websocket_url,\n"
-                  "            header=headers,\n"
-                  "            on_open=lambda ws: self.on_open(ws),\n"
-                  "            on_message=lambda ws, message: self.on_message(ws, message),\n"
-                  "            on_error=lambda ws, error: self.on_error(ws, error))\n"
-                  "\n"
-                  '        log.debug("Starting WebSocketClient")\n'
-                  "\n"
-                  "        while not self.monitor.abortRequested():\n"
-                  "\n"
-                  "            self._client.run_forever(reconnect=30)"
-              )
-              new_jc_ws = (
-                  "        def _resolve_307_server(base_url):\n"
-                  "            try:\n"
-                  "                import requests\n"
-                  "                from urllib.parse import urljoin, urlsplit\n"
-                  "                verify_cert = settings.getSetting('verify_cert') == 'true'\n"
-                  '                alt_url = (\n'
-                  '                    "https://" + base_url[7:] if base_url.startswith("http://")\n'
-                  '                    else ("http://" + base_url[8:] if base_url.startswith("https://") else None)\n'
-                  '                )\n'
-                  '                for candidate in ([base_url, alt_url] if alt_url else [base_url]):\n'
-                  '                    probe = candidate.rstrip("/") + "/System/Info/Public"\n'
-                  '                    cur_base = candidate\n'
-                  '                    ok = False\n'
-                  '                    try:\n'
-                  '                        for _ in range(5):\n'
-                  '                            resp = requests.head(probe, allow_redirects=False, timeout=10, verify=verify_cert)\n'
-                  '                            if resp.status_code == 307 and "Location" in resp.headers:\n'
-                  '                                probe = urljoin(probe, resp.headers["Location"])\n'
-                  '                                parts = urlsplit(probe)\n'
-                  '                                cur_base = f"{parts.scheme}://{parts.netloc}"\n'
-                  '                                ok = True\n'
-                  '                            elif resp.status_code < 400:\n'
-                  '                                ok = True\n'
-                  '                                break\n'
-                  '                            else:\n'
-                  '                                break\n'
-                  '                    except Exception:\n'
-                  '                        continue\n'
-                  '                    if ok:\n'
-                  '                        return cur_base\n'
-                  "            except Exception:\n"
-                  "                pass\n"
-                  "            return base_url\n"
-                  "\n"
-                  '        log.debug("Starting WebSocketClient")\n'
-                  "\n"
-                  "        while not self.monitor.abortRequested():\n"
-                  "            server = _resolve_307_server(settings.getSetting('server_address'))\n"
-                  '            if "https://" in server:\n'
-                  "                server = server.replace('https://', 'wss://')\n"
-                  "            else:\n"
-                  "                server = server.replace('http://', 'ws://')\n"
-                  '            websocket_url = "{}/socket".format(server)\n'
-                  '            log.debug("websocket url: {0}".format(websocket_url))\n'
-                  "            headers = self.api.headers\n"
-                  "            self._client = websocket.WebSocketApp(\n"
-                  "                websocket_url,\n"
-                  "                header=headers,\n"
-                  "                on_open=lambda ws: self.on_open(ws),\n"
-                  "                on_message=lambda ws, message: self.on_message(ws, message),\n"
-                  "                on_error=lambda ws, error: self.on_error(ws, error))\n"
-                  "            self._client.run_forever()"
-              )
-              assert old_jc_ws in jc_ws, "Failed to patch jellycon websocket_client.py"
-              jc_ws = jc_ws.replace(old_jc_ws, new_jc_ws, 1)
-              with open(jc_ws_path, "w", encoding="utf-8") as f:
-                  f.write(jc_ws)
-              py_compile.compile(jc_ws_path, doraise=True)
+          # 清理语法检查生成的 __pycache__ 与 .pyc，避免跨 Python 版本字节码混入 APK
+          for root_dir, dirnames, filenames in os.walk(addons_dir):
+              for dname in list(dirnames):
+                  if dname == "__pycache__":
+                      shutil.rmtree(os.path.join(root_dir, dname), ignore_errors=True)
+                      dirnames.remove(dname)
+              for fname in filenames:
+                  if fname.endswith(".pyc"):
+                      os.remove(os.path.join(root_dir, fname))
 
           # 更新 CMakeLists.txt
           if skin_added:
@@ -787,48 +1093,32 @@ jobs:
               with open(manifest_path, "w", encoding="utf-8") as f:
                   f.write(manifest)
 
-          # 更新默认皮肤、字体、简体中文与 HTTP 代理
+          # 更新默认皮肤、字体、简体中文、关闭自动更新覆盖补丁与预填 HTTP 代理
+          import re
           settings_path = os.path.join(src_dir, "system/settings/settings.xml")
           with open(settings_path, "r", encoding="utf-8") as f:
               settings = f.read()
 
-          repls = []
+          def set_setting_default(xml_text, setting_id, new_default):
+              pattern = rf'(<setting id="{re.escape(setting_id)}"[^>]*>.*?<default>)(.*?)(</default>)'
+              new_text, count = re.subn(pattern, rf'\g<1>{new_default}\g<3>', xml_text, count=1, flags=re.S)
+              assert count == 1, f"Failed to locate setting id={setting_id}"
+              return new_text
+
+          # 默认仅通知不自动安装更新，避免自动把 script.skinshortcuts 升级到 v3 或覆盖 307 补丁
+          settings = set_setting_default(settings, "general.addonupdates", "1")
           if set_ah2_default:
-              repls.append((
-                  '<setting id="lookandfeel.skin" type="addon" label="166" help="36103">\n          <level>0</level>\n          <default>skin.estuary</default>',
-                  '<setting id="lookandfeel.skin" type="addon" label="166" help="36103">\n          <level>0</level>\n          <default>skin.arctic.horizon.2</default>',
-              ))
+              settings = set_setting_default(settings, "lookandfeel.skin", "skin.arctic.horizon.2")
               if default_zh_cn:
-                  repls.append((
-                      '<setting id="lookandfeel.font" type="string" parent="lookandfeel.skin" label="13303" help="36107">\n          <level>1</level>\n          <default>Default</default>',
-                      '<setting id="lookandfeel.font" type="string" parent="lookandfeel.skin" label="13303" help="36107">\n          <level>1</level>\n          <default>CJK - Chinese / Japanese / Korean</default>',
-                  ))
+                  settings = set_setting_default(settings, "lookandfeel.font", "CJK - Chinese / Japanese / Korean")
           if default_zh_cn:
-              repls.append((
-                  '<setting id="locale.language" type="addon" label="248" help="36114">\n          <level>0</level>\n          <default>resource.language.en_gb</default>',
-                  '<setting id="locale.language" type="addon" label="248" help="36114">\n          <level>0</level>\n          <default>resource.language.zh_cn</default>',
-              ))
+              settings = set_setting_default(settings, "locale.language", "resource.language.zh_cn")
           if default_http_proxy and ":" in default_http_proxy:
               proxy_host, proxy_port = default_http_proxy.rsplit(":", 1)
-              if enable_http_proxy:
-                  repls.append((
-                      '<setting id="network.usehttpproxy" type="boolean" label="708" help="36380">\n          <level>1</level>\n          <default>false</default>',
-                      '<setting id="network.usehttpproxy" type="boolean" label="708" help="36380">\n          <level>1</level>\n          <default>true</default>',
-                  ))
-              repls.extend([
-                  (
-                      '<setting id="network.httpproxyserver" type="string" parent="network.usehttpproxy" label="706" help="36382">\n          <level>1</level>\n          <default></default>',
-                      f'<setting id="network.httpproxyserver" type="string" parent="network.usehttpproxy" label="706" help="36382">\n          <level>1</level>\n          <default>{proxy_host}</default>',
-                  ),
-                  (
-                      '<setting id="network.httpproxyport" type="integer" parent="network.usehttpproxy" label="730" help="36383">\n          <level>1</level>\n          <default>8080</default>',
-                      f'<setting id="network.httpproxyport" type="integer" parent="network.usehttpproxy" label="730" help="36383">\n          <level>1</level>\n          <default>{proxy_port}</default>',
-                  ),
-              ])
+              settings = set_setting_default(settings, "network.usehttpproxy", "true" if enable_http_proxy else "false")
+              settings = set_setting_default(settings, "network.httpproxyserver", proxy_host)
+              settings = set_setting_default(settings, "network.httpproxyport", proxy_port)
 
-          for old, new in repls:
-              assert old in settings, f"Failed to locate setting block:\n{old}"
-              settings = settings.replace(old, new, 1)
           with open(settings_path, "w", encoding="utf-8") as f:
               f.write(settings)
 
